@@ -1,0 +1,16 @@
+[package]
+name = "kennari-exec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kennari-protocol = { path = "../kennari-protocol" }
+kennari-vision = { path = "../kennari-vision" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

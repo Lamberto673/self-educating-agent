@@ -1,0 +1,17 @@
+[package]
+name = "kennari-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kennari"
+path = "src/main.rs"
+
+[dependencies]
+kennari-protocol = { path = "../kennari-protocol" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+crossterm = "0.29"
+console = "0.16"
+unicode-width = "0.2"

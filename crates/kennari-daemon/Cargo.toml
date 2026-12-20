@@ -1,0 +1,25 @@
+[package]
+name = "kennari-daemon"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kennarid"
+path = "src/main.rs"
+
+[dependencies]
+kennari-protocol = { path = "../kennari-protocol" }
+kennari-exec = { path = "../kennari-exec" }
+kennari-vision = { path = "../kennari-vision" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+uuid = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+reqwest = { workspace = true }
+futures-util = { workspace = true }
+libc = "0.2"
