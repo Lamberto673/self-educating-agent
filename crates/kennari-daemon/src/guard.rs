@@ -138,8 +138,8 @@ impl LoopGuard {
             self.strikes = self.strikes.saturating_add(1);
             Verdict::RunWithNote(format!(
                 "[kennari guard] This is your {}th near-identical shell command. Stop paging/looping \
-                 in the shell: use `read_file` for whole files or one `search_files` for the \
-                 pattern, then edit or answer.",
+                 in the shell: use `read_file` with offset/limit to read a file in ranges, or one \
+                 `search_files` for the pattern, then edit or answer.",
                 near + 1
             ))
         } else {

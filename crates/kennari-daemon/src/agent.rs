@@ -87,9 +87,13 @@ pub fn tool_specs() -> Value {
     json!([
         f("list_dir", "List entries of a directory relative to the session cwd.", json!({"path":{"type":"string"}}), json!([])),
         f("search_files", "Case-insensitive content search under the session cwd.", json!({"pattern":{"type":"string"},"path":{"type":"string"}}), json!(["pattern"])),
-        f("read_file", "Read a file relative to the session cwd.", json!({"path":{"type":"string"}}), json!(["path"])),
+        f("read_file", "Read a text file relative to the session cwd. Returns numbered lines; use offset (1-based line) and limit (lines, default 400, max 2000) to read large files in ranges. Line numbers are not part of the file.", json!({
+            "path":{"type":"string","description":"File path relative to the session cwd."},
+            "offset":{"type":"integer","minimum":1,"description":"First line to return, 1-based. Default 1. When the output ends with [more: offset=K], pass K to continue."},
+            "limit":{"type":"integer","minimum":1,"maximum":2000,"description":"Maximum number of lines to return. Default 400, max 2000."}
+        }), json!(["path"])),
         f("write_file", "Write (create/overwrite) a file relative to the session cwd.", json!({"path":{"type":"string"},"content":{"type":"string"}}), json!(["path","content"])),
-        f("patch_file", "Replace a unique old_string with new_string in a file.", json!({"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}}), json!(["path","old_string","new_string"])),
+        f("patch_file", "Replace a unique old_string with new_string in a file. old_string is the exact file text: never include the line-number prefixes shown by read_file.", json!({"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}}), json!(["path","old_string","new_string"])),
         f("run_shell", "Run a foreground shell command in the session cwd and stream its output.", json!({"command":{"type":"string"},"cwd":{"type":"string"}}), json!(["command"])),
         f("run_background", "Launch a detached long-running process (dev server).", json!({"command":{"type":"string"},"cwd":{"type":"string"}}), json!(["command"])),
         f("list_processes", "List supervised background processes.", json!({}), json!([])),
@@ -500,7 +504,7 @@ pub async fn run_turn(ctx: TurnCtx) {
 
             messages.push(tool_message(
                 &call_id,
-                &with_note(&truncate(&outcome.output, 8000), note.as_deref()),
+                &with_note(&model_output(&call.name, &outcome.output), note.as_deref()),
             ));
             guard.record(&check, outcome.success);
 
@@ -575,6 +579,17 @@ fn append_to_last_tool_message(messages: &mut [Value], note: &str) {
     if let Some(m) = messages.iter_mut().rev().find(|m| m["role"] == "tool") {
         let content = m["content"].as_str().unwrap_or("").to_string();
         m["content"] = json!(with_note(&content, Some(note)));
+    }
+}
+
+/// The tool output as the model sees it. `read_file` results are already bounded and
+/// line-aligned (`READ_MAX_BYTES` body + header/footer), so they skip the generic head+tail cut,
+/// which would drop the middle lines and the `[more: offset=K]` footer. Other tools keep it.
+fn model_output(tool: &str, output: &str) -> String {
+    if tool == "read_file" {
+        output.to_string()
+    } else {
+        truncate(output, 8000)
     }
 }
 
@@ -944,6 +959,14 @@ mod tests {
         assert!(t.ends_with("exit=101"));
         assert!(t.contains("truncated"));
         assert_eq!(truncate("short", 8000), "short");
+    }
+
+    #[test]
+    fn read_file_output_reaches_the_model_untruncated() {
+        let big = "x".repeat(20_000);
+        assert_eq!(model_output("read_file", &big), big);
+        let shell = model_output("run_shell", &big);
+        assert!(shell.len() < 8_100 && shell.contains("[truncated"), "{}", shell.len());
     }
 
     #[test]

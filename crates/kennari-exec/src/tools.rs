@@ -121,13 +121,142 @@ async fn search_files(cwd: &Path, pattern: &str, rel: &str) -> ToolOutcome {
     }
 }
 
-async fn read_file(cwd: &Path, rel: &str) -> ToolOutcome {
+/// Default number of lines `read_file` returns when `limit` is omitted.
+pub const READ_DEFAULT_LIMIT: usize = 400;
+/// Upper clamp for `read_file`'s `limit`.
+pub const READ_MAX_LIMIT: usize = 2000;
+/// Cap on the returned body (numbered lines), applied after line selection; ends on a whole line.
+pub const READ_MAX_BYTES: usize = 16_384;
+/// Cap on one displayed line.
+pub const READ_MAX_LINE_BYTES: usize = 2000;
+/// `read_file` refuses files larger than this.
+pub const READ_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// How much of the file the binary (NUL byte) check looks at.
+const READ_BINARY_PROBE: usize = 8 * 1024;
+
+const READ_RANGE_ERR: &str = "invalid range: offset must be ≥ 1 and limit 1..=2000";
+
+/// Human-readable size: `512 B`, `38.2 KB`, `3.0 MiB`.
+fn fmt_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Parse an optional positive integer argument. `Ok(None)` when absent or null, `Err` when it is
+/// present but not a non-negative integer (strings, floats, negatives).
+fn opt_uint(args: &Value, key: &str) -> Result<Option<u64>, ()> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or(()),
+    }
+}
+
+/// Validate `offset` / `limit` (spec §1.1): offset ≥ 1 (default 1), limit 1..=∞ clamped to
+/// `READ_MAX_LIMIT` (default `READ_DEFAULT_LIMIT`).
+fn read_range(args: &Value) -> Result<(usize, usize), String> {
+    let err = || READ_RANGE_ERR.to_string();
+    let offset = opt_uint(args, "offset").map_err(|_| err())?.unwrap_or(1);
+    let limit = opt_uint(args, "limit").map_err(|_| err())?.unwrap_or(READ_DEFAULT_LIMIT as u64);
+    if offset < 1 || limit < 1 {
+        return Err(err());
+    }
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX).min(READ_MAX_LIMIT);
+    Ok((offset, limit))
+}
+
+/// Render the ranged view of `bytes` (spec §1.3–1.4). Pure, so it is testable without the FS.
+fn render_read(display: &str, bytes: &[u8], offset: usize, limit: usize) -> ToolOutcome {
+    let size = fmt_size(bytes.len() as u64);
+    if bytes.is_empty() {
+        return ToolOutcome::ok(format!("[read_file {} · empty file]", display));
+    }
+    if bytes[..bytes.len().min(READ_BINARY_PROBE)].contains(&0) {
+        return ToolOutcome::err(format!("{} looks binary ({}); not read", display, size));
+    }
+    let lossy = std::str::from_utf8(bytes).is_err();
+    let text = String::from_utf8_lossy(bytes);
+
+    let mut total = 0usize;
+    let mut body = String::new();
+    let mut last = 0usize; // last line number included in `body`
+    let mut capped = false;
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        let n = i + 1;
+        total = n;
+        if n < offset || capped || n >= offset.saturating_add(limit) {
+            continue;
+        }
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let shown = if line.len() > READ_MAX_LINE_BYTES {
+            format!(
+                "{}… [line truncated, {} bytes]",
+                &line[..line.floor_char_boundary(READ_MAX_LINE_BYTES)],
+                line.len()
+            )
+        } else {
+            line.to_string()
+        };
+        let entry = format!("{:>6}\t{}\n", n, shown);
+        if last != 0 && body.len() + entry.len() > READ_MAX_BYTES {
+            capped = true;
+            continue;
+        }
+        body.push_str(&entry);
+        last = n;
+    }
+
+    if offset > total {
+        return ToolOutcome::err(format!(
+            "offset {} is past the end of {} ({} lines)",
+            offset, display, total
+        ));
+    }
+    let mut out = format!(
+        "[read_file {} · lines {}–{} of {} · {}{}]\n",
+        display,
+        offset,
+        last,
+        total,
+        size,
+        if lossy { " · non-UTF-8, lossy" } else { "" }
+    );
+    out.push_str(&body);
+    if last < total {
+        out.push_str(&format!("[more: offset={}]", last + 1));
+    } else if out.ends_with('\n') {
+        out.pop();
+    }
+    ToolOutcome::ok(out)
+}
+
+async fn read_file(cwd: &Path, args: &Value) -> ToolOutcome {
+    let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
     let path = match resolve(cwd, rel) {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(e),
     };
-    match tokio::fs::read_to_string(&path).await {
-        Ok(c) => ToolOutcome::ok(c),
+    let (offset, limit) = match read_range(args) {
+        Ok(r) => r,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    match tokio::fs::metadata(&path).await {
+        Ok(m) if m.is_file() && m.len() > READ_MAX_FILE_BYTES => {
+            return ToolOutcome::err(format!(
+                "file is {}; larger than 32 MiB — use search_files or run_shell with head/grep",
+                fmt_size(m.len())
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return ToolOutcome::err(e.to_string()),
+    }
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => render_read(rel, &bytes, offset, limit),
         Err(e) => ToolOutcome::err(e.to_string()),
     }
 }
@@ -427,7 +556,7 @@ async fn execute_inner(
     match tool {
         "list_dir" => list_dir(cwd, s("path")).await,
         "search_files" => search_files(cwd, s("pattern"), s("path")).await,
-        "read_file" => read_file(cwd, s("path")).await,
+        "read_file" => read_file(cwd, args).await,
         "write_file" => write_file(cwd, s("path"), s("content")).await,
         "patch_file" => patch_file(cwd, s("path"), s("old_string"), s("new_string")).await,
         "run_shell" => {
@@ -729,7 +858,8 @@ mod tests {
         assert!(o.success, "{}", o.output);
 
         let o = execute_tool(&dir, "read_file", &json!({"path": "a/b.txt"})).await;
-        assert!(o.success && o.output == "hello", "{}", o.output);
+        assert!(o.success, "{}", o.output);
+        assert_eq!(o.output, "[read_file a/b.txt · lines 1–1 of 1 · 5 B]\n     1\thello");
 
         let o = execute_tool(&dir, "list_dir", &json!({"path": "a"})).await;
         assert!(o.success && o.output.contains("b.txt"), "{}", o.output);
@@ -740,6 +870,163 @@ mod tests {
         let o = execute_tool(&dir, "search_files", &json!({"pattern": "world"})).await;
         assert!(o.success && o.output.contains("world"), "{}", o.output);
 
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    fn numbered(lines: std::ops::RangeInclusive<usize>, text: impl Fn(usize) -> String) -> String {
+        lines.map(|n| format!("{:>6}\t{}", n, text(n))).collect::<Vec<_>>().join("\n")
+    }
+
+    fn body_of(out: &str) -> Vec<&str> {
+        out.split('\n').filter(|l| !l.starts_with("[read_file") && !l.starts_with("[more:")).collect()
+    }
+
+    fn thousand_lines() -> Vec<u8> {
+        (1..=1000).map(|n| format!("line {n}\n")).collect::<String>().into_bytes()
+    }
+
+    #[test]
+    fn read_range_returns_only_the_requested_lines() {
+        let f = thousand_lines();
+        let o = render_read("big.txt", &f, 10, 3);
+        assert!(o.success, "{}", o.output);
+        let want = format!(
+            "[read_file big.txt · lines 10–12 of 1000 · {}]\n{}\n[more: offset=13]",
+            fmt_size(f.len() as u64),
+            numbered(10..=12, |n| format!("line {n}"))
+        );
+        assert_eq!(o.output, want);
+    }
+
+    #[test]
+    fn read_defaults_and_paging() {
+        let f = thousand_lines();
+        let o = render_read("big.txt", &f, 1, READ_DEFAULT_LIMIT);
+        assert!(o.output.contains("lines 1–400 of 1000"), "{}", o.output);
+        assert!(o.output.ends_with("[more: offset=401]"), "{}", o.output);
+        assert_eq!(body_of(&o.output).len(), 400);
+
+        let o = render_read("big.txt", &f, 801, READ_DEFAULT_LIMIT);
+        assert!(o.output.contains("lines 801–1000 of 1000"), "{}", o.output);
+        assert!(!o.output.contains("[more:"), "{}", o.output);
+        assert_eq!(body_of(&o.output).last().copied(), Some("  1000\tline 1000"));
+    }
+
+    #[test]
+    fn read_small_file_whole_by_default() {
+        let o = render_read("a.txt", b"one\ntwo\n", 1, READ_DEFAULT_LIMIT);
+        assert_eq!(o.output, format!("[read_file a.txt · lines 1–2 of 2 · 8 B]\n{}", numbered(1..=2, |n| ["one", "two"][n - 1].into())));
+    }
+
+    #[test]
+    fn read_range_args_are_validated() {
+        assert_eq!(read_range(&json!({"path": "a"})), Ok((1, READ_DEFAULT_LIMIT)));
+        assert_eq!(read_range(&json!({"offset": 5, "limit": 5000})), Ok((5, READ_MAX_LIMIT)));
+        assert_eq!(read_range(&json!({"offset": null, "limit": null})), Ok((1, READ_DEFAULT_LIMIT)));
+        for bad in [
+            json!({"offset": 0}),
+            json!({"limit": 0}),
+            json!({"offset": "3"}),
+            json!({"offset": -1}),
+            json!({"limit": 2.5}),
+        ] {
+            assert_eq!(read_range(&bad), Err(READ_RANGE_ERR.to_string()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn read_clamped_limit_returns_at_most_2000_lines() {
+        // Empty lines: 2000 × 8-byte entries (`"     N\t\n"`) stays under the byte cap.
+        let f = vec![b'\n'; 2500];
+        let (off, lim) = read_range(&json!({"limit": 5000})).unwrap();
+        let o = render_read("n.txt", &f, off, lim);
+        assert!(o.output.contains("lines 1–2000 of 2500"), "{}", o.output.lines().next().unwrap());
+        assert!(o.output.ends_with("[more: offset=2001]"));
+    }
+
+    #[test]
+    fn read_out_of_bounds() {
+        let f: Vec<u8> = (1..=812).map(|n| format!("{n}\n")).collect::<String>().into_bytes();
+        let o = render_read("src/a.rs", &f, 900, 10);
+        assert!(!o.success);
+        assert_eq!(o.output, "offset 900 is past the end of src/a.rs (812 lines)");
+        // A range that runs past the end is cut at the last line, no footer.
+        let o = render_read("src/a.rs", &f, 810, 100);
+        assert!(o.success && o.output.contains("lines 810–812 of 812"), "{}", o.output);
+        assert!(!o.output.contains("[more:"));
+        // Empty file accepts any offset.
+        let o = render_read("e.txt", b"", 50, 10);
+        assert!(o.success);
+        assert_eq!(o.output, "[read_file e.txt · empty file]");
+    }
+
+    #[test]
+    fn read_byte_cap_ends_on_a_whole_line() {
+        let line = "x".repeat(99);
+        let f: Vec<u8> = (0..300).map(|_| format!("{line}\n")).collect::<String>().into_bytes();
+        let o = render_read("w.txt", &f, 1, READ_DEFAULT_LIMIT);
+        let body = body_of(&o.output);
+        let body_bytes: usize = body.iter().map(|l| l.len() + 1).sum();
+        assert!(body_bytes <= READ_MAX_BYTES, "{body_bytes}");
+        let entry = format!("{:>6}\t{}\n", 1, line).len(); // 107
+        let k = READ_MAX_BYTES / entry;
+        assert_eq!(body.len(), k);
+        assert!(body.iter().all(|l| l.ends_with(&line)), "partial line in body");
+        assert!(o.output.contains(&format!("lines 1–{k} of 300")));
+        assert!(o.output.ends_with(&format!("[more: offset={}]", k + 1)), "{}", o.output);
+    }
+
+    #[test]
+    fn read_multibyte_utf8_lines_and_cuts() {
+        // Ranged slicing over multibyte lines returns exactly those lines.
+        let f = "α—1\n✓ two\né three\n日本語 four\n".as_bytes();
+        let o = render_read("u.txt", f, 2, 2);
+        assert!(o.success);
+        assert_eq!(body_of(&o.output), vec!["     2\t✓ two", "     3\té three"]);
+        assert!(o.output.ends_with("[more: offset=4]"));
+
+        // A 10 KB single line whose cut point falls inside each multibyte char: no panic.
+        for ch in ["—", "✓", "é", "日"] {
+            for pad in 0..4 {
+                let s = format!("{}{}", "a".repeat(READ_MAX_LINE_BYTES - 1 - pad), ch.repeat(4000));
+                let o = render_read("long.txt", s.as_bytes(), 1, 10);
+                assert!(o.success);
+                let body = body_of(&o.output)[0];
+                assert!(body.ends_with(&format!("… [line truncated, {} bytes]", s.len())), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_crlf_no_trailing_newline_binary_lossy() {
+        let o = render_read("c.txt", b"a\r\nb\r\n", 1, 10);
+        assert_eq!(body_of(&o.output), vec!["     1\ta\r", "     2\tb\r"]);
+
+        let o = render_read("t.txt", b"a\nb", 1, 10);
+        assert!(o.output.contains("lines 1–2 of 2"), "{}", o.output);
+        assert!(o.output.ends_with("     2\tb"));
+
+        let o = render_read("src/x.png", b"\x89PNG\0\0", 1, 10);
+        assert!(!o.success);
+        assert_eq!(o.output, "src/x.png looks binary (6 B); not read");
+
+        let o = render_read("l.txt", b"caf\xe9\nok\n", 1, 10);
+        assert!(o.success);
+        assert!(o.output.starts_with("[read_file l.txt · lines 1–2 of 2 · 8 B · non-UTF-8, lossy]"), "{}", o.output);
+    }
+
+    #[tokio::test]
+    async fn read_file_tool_passes_range_args() {
+        let dir = std::env::temp_dir().join(format!("kennari-read-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("r.txt"), thousand_lines()).await.unwrap();
+        let o = execute_tool(&dir, "read_file", &json!({"path": "r.txt", "offset": 500, "limit": 2})).await;
+        assert!(o.success, "{}", o.output);
+        assert_eq!(body_of(&o.output), vec!["   500\tline 500", "   501\tline 501"]);
+        let o = execute_tool(&dir, "read_file", &json!({"path": "r.txt", "offset": "x"})).await;
+        assert!(!o.success && o.output == READ_RANGE_ERR);
+        let o = execute_tool(&dir, "read_file", &json!({"path": "missing.txt"})).await;
+        assert!(!o.success);
         tokio::fs::remove_dir_all(&dir).await.ok();
     }
 

@@ -13,12 +13,17 @@ Build **Kennari**, an autonomous coding agent that is faster, smoother, and clea
 kennari/
 ├── Cargo.toml                  # Standalone [workspace] (do not add to ../Cargo.toml)
 ├── PLAN.md
-├── docs/phases/
-│   ├── phase1.md               # Protocol, tools, supervisor, daemon, fallback & policy gate
-│   ├── phase2.md               # Two-zone TUI (Kensei-inspired stream + borderless composer)
-│   ├── phase3.md               # Hardware probe + local Ollama VLM sidecar + inspect_screen
-│   ├── phase4.md               # Opt-in desktop/PC control + Think-Twice enforcement
-│   └── phase5.md               # UI/UX overhaul, boxed callouts, slash autocomplete, MCP plugins, cancel fix
+├── docs/
+│   ├── v0.2-spec.md            # Next release: read_file range contract + per-turn context trimming
+│   ├── benchmarks.md           # Release baselines (v0.1 = kennarid PID 266292) + measurement method
+│   ├── incidents.md            # Production bugs: symptom, root cause, fix, regression test
+│   ├── design-critique/        # CLI design critiques behind the polish pass
+│   └── phases/
+│       ├── phase1.md           # Protocol, tools, supervisor, daemon, fallback & policy gate
+│       ├── phase2.md           # Two-zone TUI (Kensei-inspired stream + borderless composer)
+│       ├── phase3.md           # Hardware probe + local Ollama VLM sidecar + inspect_screen
+│       ├── phase4.md           # Opt-in desktop/PC control + Think-Twice enforcement
+│       └── phase5.md           # UI/UX overhaul, boxed callouts, slash autocomplete, MCP plugins, cancel fix
 └── crates/
     ├── kennari-protocol/       # Shared serde IPC types (NO UI strings, NO ANSI codes)
     ├── kennari-exec/           # Dynamic-cwd tools, background supervisor, later PC control
@@ -39,6 +44,8 @@ kennari/
 | Polish / hardening | Compact critique-driven UI, shell timeout, bracketed paste and queue cancellation | ✅ Complete — 8-row welcome box + braille scorpion (+ `--splash`), critique hex palette, grouped tool rows, right-aligned `YOU` bubbles, `vision` rename, `run_shell` 120s timeout (`KENNARI_SHELL_TIMEOUT_S`) with group kill + detached-server hint, bracketed paste, cancel-clears-queue; 126 tests, zero warnings; release binaries reinstalled and `kennarid` restarted |
 | Reliability guardrails | Deterministic loop/progress guard (`kennari-daemon/src/guard.rs`): identical-call note → block → clean stop, near-identical shell paging nudge, exploration-streak nudge (8 steps) / stop (15), failure-streak nudge; explained stop on 50-step budget; UTF-8-safe head+tail tool-output truncation; malformed tool args rejected instead of run as `{}`; unique ids for id-less tool calls | ✅ Complete — 141 tests, zero warnings (binaries reinstalled with the stall fix below) |
 | Stream-stall fix | Root cause of the 27-min `thinking` hang on `deepseek-v4.1-flash`: `ThinkSplitter::held_suffix` sliced mid-UTF-8 (`—`) and panicked the turn task before its terminator. Fixed, plus defence in depth in `kennari-daemon`: idle watchdog now counts only real progress (content / reasoning / tool-call deltas, usage), not SSE keep-alive comments (`KENNARI_STREAM_TIMEOUT_S`, 60s, fails over); new wall-clock limit per model response across failover (`KENNARI_TURN_TIMEOUT_S`, 180s, terminal); `data: [DONE]` now ends the read even if the socket stays open; deterministic `TurnEnd` → at most one `Error` + exactly one terminator for every exit (done / cancel / guard stop / budget / LLM failure); `supervise_turn` turns a panic into `Error` + `TurnComplete` and aborts a cancelled turn still wedged after 3s; one live turn per session (a new `SendTurn` cancels the old one), turns cancelled on client disconnect, stale approvals pruned | ✅ Complete — 158 tests, zero warnings; binaries reinstalled, `kennarid` restarted |
+| Supervisor UTF-8 fix | `kennari-exec/src/supervisor.rs` `detect_url` panicked on multibyte dev-server output (`—`); now compares raw bytes, `tail()` starts on a whole character, `multibyte_utf8_output_never_panics` regression test; workspace-wide sweep of raw `&str` slicing found nothing else unsafe ([incidents.md](docs/incidents.md) INC-001…003) | ✅ Complete — 159 tests, zero warnings; `kennarid` PID 266292 = **v0.1 baseline** ([benchmarks.md](docs/benchmarks.md)); included in commit `5f10bf7` |
+| v0.2 | Ranged `read_file` (`offset`/`limit`, numbered lines, 16 KiB line-aligned cap, exempt from the 8 KB head+tail cut) and deterministic per-turn context trimming (`context.rs`: 80 % trigger → 60 % target, protected system/prompt/last 3 steps, tiered stubs, clean stop when exhausted). `ui.rs`/CLI styling stay frozen | 🚧 In progress — [docs/v0.2-spec.md](docs/v0.2-spec.md): ranged `read_file` (§1) done, 170 tests, zero warnings, binaries reinstalled, `kennarid` PID 302884; context trimming (§2) not started |
 
 **Phase 1 highlights:** `/tmp/kennari-daemon.sock` daemon with dynamic-`cwd` tools, a process
 supervisor (`is_background_command` guardrail), OpenRouter SSE streaming with client-side model
