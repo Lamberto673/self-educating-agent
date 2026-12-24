@@ -73,6 +73,16 @@ pub struct TurnCtx {
     pub plugins: Arc<plugins::Hub>,
 }
 
+/// What `read_file`'s `path` accepts, naming the extra read roots when there are any.
+fn read_path_description(extra_roots: &[PathBuf]) -> String {
+    let mut d = "File path, relative to the session cwd or absolute inside it.".to_string();
+    if !extra_roots.is_empty() {
+        let roots: Vec<_> = extra_roots.iter().map(|r| r.to_string_lossy()).collect();
+        d.push_str(&format!(" Files under these directories can be read too (never written): {}.", roots.join(", ")));
+    }
+    d
+}
+
 /// OpenAI-style tool definitions exposed to the model.
 pub fn tool_specs() -> Value {
     let f = |name: &str, desc: &str, props: Value, required: Value| {
@@ -88,8 +98,8 @@ pub fn tool_specs() -> Value {
     json!([
         f("list_dir", "List entries of a directory relative to the session cwd.", json!({"path":{"type":"string"}}), json!([])),
         f("search_files", "Case-insensitive content search under the session cwd.", json!({"pattern":{"type":"string"},"path":{"type":"string"}}), json!(["pattern"])),
-        f("read_file", "Read a text file relative to the session cwd. Returns numbered lines; use offset (1-based line) and limit (lines, default 400, max 2000) to read large files in ranges. Line numbers are not part of the file.", json!({
-            "path":{"type":"string","description":"File path relative to the session cwd."},
+        f("read_file", "Read a text file. Returns numbered lines; use offset (1-based line) and limit (lines, default 400, max 2000) to read large files in ranges. Line numbers are not part of the file.", json!({
+            "path":{"type":"string","description":read_path_description(&kennari_exec::tools::extra_read_roots())},
             "offset":{"type":"integer","minimum":1,"description":"First line to return, 1-based. Default 1. When the output ends with [more: offset=K], pass K to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":2000,"description":"Maximum number of lines to return. Default 400, max 2000."}
         }), json!(["path"])),
@@ -683,6 +693,13 @@ mod tests {
             assert_eq!(s["type"], "function");
             assert!(s["function"]["name"].as_str().is_some());
         }
+    }
+
+    #[test]
+    fn read_file_spec_names_the_extra_roots() {
+        assert!(!read_path_description(&[]).contains("directories"));
+        let d = read_path_description(&["/srv/docs".into(), "/opt/ref".into()]);
+        assert!(d.contains("/srv/docs, /opt/ref") && d.contains("never written"), "{d}");
     }
 
     #[test]

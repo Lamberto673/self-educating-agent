@@ -434,6 +434,92 @@ pub fn fallback_line(from: &str, to: &str, reason: &str, w: usize) -> String {
     )
 }
 
+/// Line-by-line diff of `old` → `new`: `(' ' | '-' | '+', line)`, removals before additions.
+fn line_diff<'a>(old: &'a str, new: &'a str) -> Vec<(char, &'a str)> {
+    /// Largest LCS table (old × new changed lines); beyond it the block is shown as replaced.
+    const MAX_CELLS: usize = 250_000;
+    let split = |s: &'a str| -> Vec<&'a str> { if s.is_empty() { Vec::new() } else { s.split('\n').collect() } };
+    let (a, b) = (split(old), split(new));
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let foot = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (ma, mb) = (&a[head..a.len() - foot], &b[head..b.len() - foot]);
+
+    let mut out: Vec<(char, &str)> = a[..head].iter().map(|l| (' ', *l)).collect();
+    if ma.len().saturating_mul(mb.len()) > MAX_CELLS {
+        out.extend(ma.iter().map(|l| ('-', *l)));
+        out.extend(mb.iter().map(|l| ('+', *l)));
+    } else {
+        // lcs[i][j] = longest common subsequence of ma[i..] and mb[j..].
+        let width = mb.len() + 1;
+        let mut lcs = vec![0u32; (ma.len() + 1) * width];
+        for i in (0..ma.len()).rev() {
+            for j in (0..mb.len()).rev() {
+                lcs[i * width + j] = if ma[i] == mb[j] {
+                    lcs[(i + 1) * width + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < ma.len() || j < mb.len() {
+            if i < ma.len() && j < mb.len() && ma[i] == mb[j] {
+                out.push((' ', ma[i]));
+                i += 1;
+                j += 1;
+            } else if j == mb.len() || (i < ma.len() && lcs[(i + 1) * width + j] >= lcs[i * width + j + 1]) {
+                out.push(('-', ma[i]));
+                i += 1;
+            } else {
+                out.push(('+', mb[j]));
+                j += 1;
+            }
+        }
+    }
+    out.extend(a[a.len() - foot..].iter().map(|l| (' ', *l)));
+    out
+}
+
+/// Most diff rows shown for one edit.
+const DIFF_MAX_ROWS: usize = 12;
+
+/// A finished `patch_file`: `✓ Edited <path> +A −R`, then the changed lines (`+` green, `-` red)
+/// with one dim line of context around each change, capped at `DIFF_MAX_ROWS`.
+pub fn patch_rows(path: &str, old: &str, new: &str, w: usize) -> Vec<String> {
+    let diff = line_diff(old, new);
+    let count = |sign: char| diff.iter().filter(|(s, _)| *s == sign).count();
+    let stat = format!("{} {}", paint(&format!("+{}", count('+')), GREEN), paint(&format!("−{}", count('-')), RED));
+    let lead = format!("{} {} ", paint("✓", GREEN), bold("Edited", CREAM));
+    let room = w.saturating_sub(vis_width(&lead) + vis_width(&stat) + 1).max(4);
+    let mut rows = vec![clamp_line(&format!("{}{} {}", lead, paint(&clamp_str(path, room), CREAM), stat), w)];
+
+    let changed = |i: usize| diff.get(i).is_some_and(|(s, _)| *s != ' ');
+    let shown: Vec<usize> = (0..diff.len())
+        .filter(|&i| {
+            let context = changed(i + 1) || (i > 0 && changed(i - 1));
+            changed(i) || (context && !diff[i].1.trim().is_empty())
+        })
+        .collect();
+    // Never replace a single leftover row by a "1 more" marker of the same height.
+    let limit = if shown.len() > DIFF_MAX_ROWS { DIFF_MAX_ROWS - 1 } else { shown.len() };
+    for &i in &shown[..limit] {
+        let (sign, line) = diff[i];
+        // Tabs become spaces; other control characters must not reach the terminal raw.
+        let text: String = line.replace('\t', "    ").chars().map(display_char).collect();
+        let text = clamp_str(&format!("{} {}", sign, text), w.saturating_sub(2).max(1));
+        let color = match sign {
+            '+' => GREEN,
+            '-' => RED,
+            _ => OLIVE,
+        };
+        rows.push(clamp_line(&format!("  {}", paint(&text, color)), w));
+    }
+    if limit < shown.len() {
+        rows.push(clamp_line(&format!("  {}", dim(&format!("… {} more lines", shown.len() - limit))), w));
+    }
+    rows
+}
+
 /// Risk bar `[■■■□□□□□□□] 30/100`.
 fn risk_bar(score: u8) -> String {
     let score = score.min(100);
@@ -758,6 +844,7 @@ pub enum RunState {
 /// Everything the status bar shows.
 pub struct StatusInfo<'a> {
     pub model: &'a str,
+    pub cwd: &'a str,
     pub used: u64,
     pub max: u64,
     pub tps: Option<f64>,
@@ -789,14 +876,38 @@ fn ctx_bar(pct: u64, cells: usize) -> String {
     )
 }
 
-/// One-line status bar: `deepseek-v4.1-flash · 7.5k/1.0M [██░░░░░░] 1% · ↑ 142 t/s · 14.2s ·
-/// eyes: off · ✓ ready`. When the terminal is narrow, optional fields (eyes → tok/s → elapsed →
-/// context bar) drop first; model, `⚡ pc: ARMED` and the run state are kept. Never wider than `w`.
+/// The last path component, for tight status bars.
+pub fn cwd_base(cwd: &str) -> String {
+    let base = cwd.trim_end_matches('/').rsplit('/').next().filter(|b| !b.is_empty()).unwrap_or("/");
+    clamp_str(&base.chars().map(display_char).collect::<String>(), 18)
+}
+
+/// `~`-relative cwd; long paths keep only their last two components (`…/hermes-core/kennari`).
+fn cwd_label(cwd: &str) -> String {
+    let path: String = home_relative(cwd).chars().map(display_char).collect();
+    if vis_width(&path) <= 28 {
+        return path;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let short = format!("…/{}", parts[parts.len().saturating_sub(2)..].join("/"));
+    if vis_width(&short) <= 28 {
+        short
+    } else {
+        cwd_base(cwd)
+    }
+}
+
+/// One-line status bar: `deepseek-v4.1-flash · ~/proj · 7.5k/1.0M [██░░░░░░] 1% · ↑ 142 t/s ·
+/// 14.2s · vision: off · ✓ ready`. As the terminal narrows, vision and tok/s drop first, then the
+/// context and cwd fields shorten (`ctx 1%`, last path component), then the model name shrinks and
+/// cwd, elapsed and context drop. `⚡ pc: ARMED` and the run state are kept. Never wider than `w`.
 pub fn status_bar(s: &StatusInfo, w: usize) -> String {
     let short_model = s.model.rsplit('/').next().unwrap_or(s.model);
     let pct = pct_of(s.used, s.max);
     let ctx_short = format!("{}/{}", fmt_tokens(s.used), fmt_tokens(s.max));
     let ctx_long = format!("{} {} {}%", ctx_short, ctx_bar(pct, 8), pct);
+    let ctx_pct = format!("ctx {}%", pct);
+    let (cwd_long, cwd_short) = (cwd_label(s.cwd), cwd_base(s.cwd));
     let state = match s.state {
         RunState::Ready => format!("{} {}", paint("✓", GREEN), paint("ready", GREEN)),
         RunState::Working => format!("{} {}", paint("◈", BLAZE), paint("working", BLAZE)),
@@ -805,8 +916,9 @@ pub fn status_bar(s: &StatusInfo, w: usize) -> String {
     let eyes = if s.eyes.trim().is_empty() || s.eyes == "off" { "off".to_string() } else { clamp_str(s.eyes, 22) };
 
     // (keep-priority, rendered field). Higher priority survives longer.
-    let build_with = |ctx: Option<&str>, keep: u8, model_cap: usize| -> String {
+    let build = |ctx: Option<&str>, cwd: &str, keep: u8, model_cap: usize| -> String {
         let mut f: Vec<(u8, String)> = vec![(9, paint(&clamp_str(short_model, model_cap), CREAM))];
+        f.push((6, dim(cwd)));
         if let Some(c) = ctx {
             f.push((8, paint(c, CREAM)));
         }
@@ -814,7 +926,7 @@ pub fn status_bar(s: &StatusInfo, w: usize) -> String {
             f.push((4, dim(&format!("↑ {:.0} t/s", t))));
         }
         if let Some(ms) = s.elapsed_ms {
-            f.push((5, dim(&fmt_dur(ms))));
+            f.push((7, dim(&fmt_dur(ms))));
         }
         f.push((3, format!("{} {}", dim("vision:"), paint(&eyes, if eyes == "off" { OLIVE } else { SANDY }))));
         if s.pc_armed {
@@ -824,25 +936,31 @@ pub fn status_bar(s: &StatusInfo, w: usize) -> String {
         f.retain(|(p, _)| *p >= keep);
         f.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join(&dim(" · "))
     };
-    let build = |ctx: Option<&str>, keep: u8| build_with(ctx, keep, 30);
     // Progressively degrade until the line fits.
-    for (ctx, keep) in [
-        (Some(ctx_long.as_str()), 0u8),
-        (Some(ctx_long.as_str()), 4),
-        (Some(ctx_long.as_str()), 5),
-        (Some(ctx_long.as_str()), 8),
-        (Some(ctx_short.as_str()), 8),
-        (None, 9),
+    let (long, pct) = (Some(ctx_long.as_str()), Some(ctx_pct.as_str()));
+    for (ctx, cwd, keep, model_cap) in [
+        (long, &cwd_long, 0u8, 30),
+        (long, &cwd_long, 4, 30),
+        (long, &cwd_long, 6, 30),
+        (pct, &cwd_long, 6, 30),
+        (pct, &cwd_short, 6, 30),
+        (pct, &cwd_short, 6, 14),
+        (pct, &cwd_short, 6, 8),
+        (pct, &cwd_short, 7, 14),
+        (pct, &cwd_short, 7, 8),
+        (pct, &cwd_short, 7, 5),
+        (pct, &cwd_short, 8, 30),
+        (None, &cwd_short, 9, 30),
     ] {
-        let line = build(ctx, keep);
+        let line = build(ctx, cwd, keep, model_cap);
         if vis_width(&line) <= w {
             return line;
         }
     }
     // Last resort: shrink the model name into whatever room the mandatory fields leave.
-    let rest = vis_width(&build_with(None, 9, 1)).saturating_sub(1);
+    let rest = vis_width(&build(None, "", 9, 1)).saturating_sub(1);
     let room = w.saturating_sub(rest + 3).max(1);
-    clamp_line(&build_with(None, 9, room), w)
+    clamp_line(&build(None, "", 9, room), w)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1063,6 +1181,7 @@ mod tests {
     fn status_bar_is_one_line_and_degrades_gracefully() {
         let mk = |pc: bool, state: RunState| StatusInfo {
             model: "deepseek/deepseek-v4.1-flash",
+            cwd: "/srv/proj",
             used: 7_500,
             max: 1_048_576,
             tps: Some(142.0),
@@ -1074,7 +1193,7 @@ mod tests {
         let full = plain(&status_bar(&mk(false, RunState::Ready), 120));
         assert_eq!(
             full,
-            "deepseek-v4.1-flash · 7.5k/1.0M [█░░░░░░░] 1% · ↑ 142 t/s · 14.2s · vision: off · ✓ ready"
+            "deepseek-v4.1-flash · /srv/proj · 7.5k/1.0M [█░░░░░░░] 1% · ↑ 142 t/s · 14.2s · vision: off · ✓ ready"
         );
         for w in [120usize, 100, 80, 60, 50, 40, 30] {
             for pc in [false, true] {
@@ -1082,26 +1201,88 @@ mod tests {
                 assert!(!bar.contains('\n'));
                 assert!(vis_width(&bar) <= w, "{} cols: {:?}", w, plain(&bar));
                 let p = plain(&bar);
-                if w >= 60 || (!pc && w >= 40) {
+                if w >= 100 {
                     assert!(p.contains("deepseek-v4.1-flash") && p.contains("working"), "{}: {}", w, p);
                 } else if w >= 40 {
-                    // armed + narrow: the model name shrinks before ARMED / state are dropped
-                    assert!(p.starts_with("deepseek") && p.contains("working"), "{}: {}", w, p);
+                    // narrow: the model name shrinks before ARMED / state are dropped
+                    assert!(p.starts_with("deep") && p.contains("working"), "{}: {}", w, p);
                 }
                 if pc && w >= 40 {
                     assert!(p.contains("pc: ARMED"), "{}: {}", w, p);
                 }
             }
         }
-        // Trailing optional fields drop first: vision goes before the context bar.
-        let p80 = plain(&status_bar(&mk(false, RunState::Ready), 80));
-        assert!(p80.contains("7.5k/1.0M") && !p80.contains("vision:"), "{}", p80);
+        // Trailing optional fields drop first; cwd, context % and elapsed outlive them.
+        for (w, want) in [
+            (84, "deepseek-v4.1-flash · /srv/proj · 7.5k/1.0M [█░░░░░░░] 1% · 14.2s · ✓ ready"),
+            (62, "deepseek-v4.1-flash · /srv/proj · ctx 1% · 14.2s · ✓ ready"),
+            (54, "deepseek-v4.1-flash · proj · ctx 1% · 14.2s · ✓ ready"),
+            (50, "deepseek-v4.1… · proj · ctx 1% · 14.2s · ✓ ready"),
+            (46, "deepsee… · proj · ctx 1% · 14.2s · ✓ ready"),
+            (36, "deepsee… · ctx 1% · 14.2s · ✓ ready"),
+        ] {
+            assert_eq!(plain(&status_bar(&mk(false, RunState::Ready), w)), want, "{w} cols");
+        }
         let p50 = plain(&status_bar(&mk(false, RunState::Ready), 50));
         assert!(p50.contains("ready") && !p50.contains("t/s"), "{}", p50);
         assert!(plain(&status_bar(&mk(false, RunState::Cancelling), 120)).contains("cancelling"));
         // No usage yet / unknown max never panics or divides by zero.
         let empty = StatusInfo { used: 0, max: 0, tps: None, elapsed_ms: None, ..mk(false, RunState::Ready) };
         assert!(plain(&status_bar(&empty, 80)).contains("0/0"));
+    }
+
+    #[test]
+    fn cwd_labels_are_short_and_safe() {
+        assert_eq!(cwd_label("/srv/proj"), "/srv/proj");
+        assert_eq!(cwd_label("/very/long/path/to/some/hermes-core/kennari"), "…/hermes-core/kennari");
+        assert_eq!(cwd_label(&format!("/a/{}/{}", "b".repeat(30), "日".repeat(30))), cwd_base(&"日".repeat(30)));
+        assert!(vis_width(&cwd_base(&"日".repeat(30))) <= 18);
+        assert_eq!((cwd_base("/"), cwd_label("/"), cwd_base("")), ("/".into(), "/".into(), "/".into()));
+        assert!(!cwd_label("/a/\x1b[2Jx").contains('\x1b'));
+    }
+
+    #[test]
+    fn patch_rows_show_a_compact_diff() {
+        let old = "fn a() {\n    one();\n    two();\n    three();\n    four();\n}\n";
+        let new = "fn a() {\n    one();\n    TWO();\n    three();\n    four();\n    five();\n}\n";
+        let p: Vec<String> = patch_rows("src/a.rs", old, new, 80).iter().map(|r| plain(r)).collect();
+        assert_eq!(
+            p,
+            [
+                "✓ Edited src/a.rs +2 −1",
+                "        one();",
+                "  -     two();",
+                "  +     TWO();",
+                "        three();",
+                "        four();",
+                "  +     five();",
+                "    }",
+            ]
+        );
+        // Pure insertion / deletion / no visible change.
+        assert_eq!(plain(&patch_rows("f", "", "x\ny", 80).join("|")), "✓ Edited f +2 −0|  + x|  + y");
+        assert_eq!(plain(&patch_rows("f", "x", "", 80).join("|")), "✓ Edited f +0 −1|  - x");
+        assert_eq!(patch_rows("f", "x", "x", 80).len(), 1);
+    }
+
+    #[test]
+    fn patch_rows_are_capped_and_never_wrap_or_inject() {
+        let old: String = (0..40).map(|i| format!("old {i}\n")).collect();
+        let new: String = (0..40).map(|i| format!("new {i}\n")).collect();
+        let rows = patch_rows("f", &old, &new, 80);
+        assert_eq!(rows.len(), 1 + DIFF_MAX_ROWS);
+        assert_eq!(plain(&rows[0]), "✓ Edited f +40 −40");
+        assert_eq!(plain(rows.last().unwrap()), "  … 69 more lines");
+        // Past the LCS limit the block is shown as replaced, still counted exactly.
+        let huge = |c: &str| (0..3000).map(|i| format!("{c}{i}\n")).collect::<String>();
+        assert!(plain(&patch_rows("f", &huge("a"), &huge("b"), 80)[0]).ends_with("+3000 −3000"));
+
+        let evil = format!("\t\x1b[2J\x07{}\r", "日—✓é".repeat(50));
+        for w in [120usize, 80, 50, 20, 12] {
+            let rows = patch_rows(&"long/path/".repeat(20), &evil, &format!("{evil}!"), w);
+            assert_no_wrap(&rows, w);
+            assert!(rows.iter().all(|r| !plain(r).contains(['\x1b', '\x07', '\r', '\t'])));
+        }
     }
 
     #[test]

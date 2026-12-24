@@ -6,6 +6,7 @@
 //! result. It is a pure function of its inputs, and trimming twice changes nothing.
 
 use crate::guard::{self, Kind};
+use crate::plugins;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +32,11 @@ const ARGS_MAX: usize = 2048;
 const ARG_HEAD: usize = 512;
 /// Characters of a command shown in a stub.
 const TARGET_CHARS: usize = 80;
+/// Characters of skill headings / plugin output kept as a summary.
+const SUMMARY_CHARS: usize = 200;
+
+/// Slot of `TrimReport::tiers` counting shortened tool-call arguments.
+const ARGS_SLOT: usize = 7;
 
 const STUB_PREFIX: &str = "[trimmed";
 const NARRATION_SUFFIX: &str = "… [trimmed]";
@@ -115,9 +121,9 @@ pub struct TrimReport {
     pub budget: usize,
     /// Whether the estimate was past the trigger, i.e. a trim pass ran.
     pub triggered: bool,
-    /// Rewrites per tier; index 6 is shortened tool-call arguments.
-    pub tiers: [usize; 7],
-    /// Reads whose output is gone and whose stub invites the model to run them again.
+    /// Rewrites per tier (tier 1 first); the last slot is shortened tool-call arguments.
+    pub tiers: [usize; ARGS_SLOT + 1],
+    /// Calls whose output is gone, so running them again is not a pointless repeat.
     pub rerunnable: Vec<(String, Value)>,
 }
 
@@ -145,7 +151,7 @@ impl TrimReport {
             .iter()
             .enumerate()
             .filter(|(_, n)| **n > 0)
-            .map(|(i, n)| if i == 6 { format!("args:{n}") } else { format!("{}:{n}", i + 1) })
+            .map(|(i, n)| if i == ARGS_SLOT { format!("args:{n}") } else { format!("{}:{n}", i + 1) })
             .collect();
         format!(
             "trim session={} step={} before={} after={} stubbed={} tiers={}",
@@ -213,6 +219,61 @@ impl Call {
             None => String::new(),
         }
     }
+}
+
+/// Output of a loaded skill or an MCP plugin: neither exploration nor workspace progress.
+fn is_skill_or_plugin(tool: &str) -> bool {
+    tool == "load_skill" || tool.starts_with(plugins::TOOL_PREFIX)
+}
+
+/// Whitespace-collapsed text of at most `max` characters.
+fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &flat[..cut]),
+        None => flat,
+    }
+}
+
+/// The section headings of a skill body, without its `# name` title or anything in code fences.
+fn skill_sections(body: &str) -> Vec<&str> {
+    let mut fenced = false;
+    body.lines()
+        .skip(1)
+        .filter_map(|l| {
+            if l.trim_start().starts_with("```") {
+                fenced = !fenced;
+            }
+            let title = l.trim_start_matches('#');
+            (!fenced && title.len() < l.len() && title.starts_with(' ')).then(|| title.trim())
+        })
+        .collect()
+}
+
+/// Header plus one-line summary for a skill (what it covers, how to get it back) or a plugin
+/// result (which call, how it began). Plugins may have side effects, so no re-run is suggested.
+fn skill_or_plugin_stub(c: &Call, body: &str) -> String {
+    if c.tool == "load_skill" {
+        let name = c.identity();
+        let sections = one_line(&skill_sections(body).join("; "), SUMMARY_CHARS);
+        let covers = if sections.is_empty() { String::new() } else { format!(" — sections: {sections}") };
+        return format!(
+            "[trimmed: skill {} (step {}, {} bytes){}; call load_skill again if its instructions are needed]",
+            name,
+            c.step,
+            body.len(),
+            covers
+        );
+    }
+    let name = c.tool.trim_start_matches(plugins::TOOL_PREFIX).replacen("__", ":", 1);
+    let label = format!("{} {}", name, one_line(&c.identity(), TARGET_CHARS));
+    format!(
+        "[trimmed: plugin {} (step {}, {} bytes) — began: {}]",
+        label.trim_end(),
+        c.step,
+        body.len(),
+        one_line(body, SUMMARY_CHARS)
+    )
 }
 
 /// Pair every tool result with its call. Results are pushed in call order, so position decides and
@@ -460,8 +521,8 @@ pub fn trim(messages: &mut [Value], budget_tokens: usize, est: &Estimate) -> Tri
         }
     }
 
-    // Tier 4: builds, tests, edits, and everything else that succeeded (skills, plugins).
-    for c in old().filter(|c| c.success && c.kind != Kind::Explore) {
+    // Tier 4: builds, tests and edits.
+    for c in old().filter(|c| c.success && c.kind != Kind::Explore && !is_skill_or_plugin(&c.tool)) {
         if t.done() {
             break;
         }
@@ -471,12 +532,22 @@ pub fn trim(messages: &mut [Value], budget_tokens: usize, est: &Estimate) -> Tri
         });
     }
 
-    // Tier 5: failures superseded by a newer failure of the same call target.
+    // Tier 5: skills and plugins. After tier 4, because skill instructions still steer the work.
+    for c in old().filter(|c| c.success && is_skill_or_plugin(&c.tool)) {
+        if t.done() {
+            break;
+        }
+        if t.stub(5, c, |body| skill_or_plugin_stub(c, body)) {
+            t.report.rerunnable.push((c.tool.clone(), c.args.clone()));
+        }
+    }
+
+    // Tier 6: failures superseded by a newer failure of the same call target.
     for c in old().filter(|c| !c.success && !latest_failures.contains(&c.index)) {
         if t.done() {
             break;
         }
-        t.stub(5, c, |body| {
+        t.stub(6, c, |body| {
             let kept = tail(body, FAIL_TAIL);
             format!(
                 "[trimmed {} bytes of failed {} output from step {}] …\n{}",
@@ -498,7 +569,7 @@ pub fn trim(messages: &mut [Value], budget_tokens: usize, est: &Estimate) -> Tri
         .take(last_old_step)
         .collect();
 
-    // Tier 6: narration.
+    // Tier 7: narration.
     for &i in &old_assistant {
         if t.done() {
             break;
@@ -512,7 +583,7 @@ pub fn trim(messages: &mut [Value], budget_tokens: usize, est: &Estimate) -> Tri
         if short.len() < content.len() {
             t.bytes -= content.len() - short.len();
             t.messages[i]["content"] = json!(short);
-            t.report.tiers[5] += 1;
+            t.report.tiers[6] += 1;
         }
     }
 
@@ -527,7 +598,7 @@ pub fn trim(messages: &mut [Value], budget_tokens: usize, est: &Estimate) -> Tri
             if let Some(short) = shorten_args(raw) {
                 t.bytes -= raw.len() - short.len();
                 t.messages[i]["tool_calls"][k]["function"]["arguments"] = json!(short);
-                t.report.tiers[6] += 1;
+                t.report.tiers[ARGS_SLOT] += 1;
             }
         }
     }
@@ -684,7 +755,7 @@ mod tests {
         assert!(t.content(noted).starts_with("[trimmed: read_file a.rs lines 1–400 (step 1, 9000 bytes)"), "{}", t.content(noted));
         assert!(t.content(noted).ends_with(note));
         assert!(t.content(old_fail).starts_with("[trimmed 8000 bytes of failed run_shell output from step 2]"));
-        assert_eq!(r.tiers, [0, 0, 1, 0, 1, 0, 0]);
+        assert_eq!(r.tiers, [0, 0, 1, 0, 0, 1, 0, 0]);
     }
 
     #[test]
@@ -715,7 +786,7 @@ mod tests {
             }
         }
         assert!(str_of(&t.messages[2]["tool_calls"][0]["function"], "arguments").contains("bytes trimmed]"));
-        assert_eq!(r.tiers, [0, 0, 0, 7, 0, 7, 7]);
+        assert_eq!(r.tiers, [0, 0, 0, 7, 0, 0, 7, 7]);
     }
 
     #[test]
@@ -726,7 +797,7 @@ mod tests {
         t.step("patch_file", json!({"path":"a.rs","old_string":"x","new_string":"y"}), true, "patched");
         t.pad();
         let r = t.trim_some();
-        assert_eq!(r.tiers, [1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r.tiers, [1, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             t.content(stale),
             "[trimmed: read_file ./a.rs lines 1–400 (step 2) — file was modified at step 3; re-read if needed]"
@@ -771,7 +842,7 @@ mod tests {
         let newest = t.step("read_file", json!({"path":"a.rs","offset":1,"limit":400}), true, &big("a", 8000));
         t.pad();
         let r = t.trim_some();
-        assert_eq!(r.tiers, [0, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(r.tiers, [0, 1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(t.content(first), "[trimmed: duplicate of step 3's read of a.rs lines 1–400]");
         assert!(t.content(other_range).starts_with("bbb") && t.content(newest).starts_with("aaa"));
         assert!(r.rerunnable.is_empty(), "the newest copy is still in context");
@@ -784,12 +855,53 @@ mod tests {
         let explore = t.step("search_files", json!({"pattern":"foo"}), true, &big("s", 8000));
         t.pad();
         let r = t.trim_some();
-        assert_eq!(r.tiers, [0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(r.tiers, [0, 0, 1, 0, 0, 0, 0, 0]);
         assert_eq!(t.content(explore), "[trimmed: search_files foo (step 2, 8000 bytes) — re-run if needed]");
         assert!(t.content(act).starts_with("ttt"));
         t.trim_all();
         assert!(t.content(act).starts_with("[trimmed 7606 bytes of run_shell output from step 1] …\n"));
         assert!(t.content(act).ends_with("exit=0"));
+    }
+
+    #[test]
+    fn skills_and_plugins_compact_to_a_header_after_act_output() {
+        let skill = format!(
+            "# rust\n\nintro\n## Errors\n{}\n```sh\n# not a heading\n```\n### Testing  tips\n#hashtag\nLAST LINE",
+            big("use anyhow. ", 6000)
+        );
+        let note = "\n\n[kennari guard] note";
+        let mut t = Turn::new();
+        let s = t.step_with("", "load_skill", json!({"name":"rust"}), true, &skill, note);
+        let p = t.step("mcp__fs__read__all", json!({"path":"/srv/x"}), true, &format!("line one\n  line two\n{}END", big("p", 5000)));
+        let small = t.step("mcp__fs__stat", json!({}), true, "42 bytes");
+        let act = t.step("run_shell", build(1), true, &big("t", 9000));
+        t.pad();
+
+        let r = t.trim_some();
+        assert_eq!(r.tiers, [0, 0, 0, 1, 0, 0, 0, 0], "act output goes first");
+        assert!(t.content(act).starts_with("[trimmed 8600 bytes"));
+
+        let r = t.trim_all();
+        assert_eq!(r.tiers, [0, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(
+            t.content(s),
+            format!(
+                "[trimmed: skill rust (step 1, {} bytes) — sections: Errors; Testing tips; call load_skill again \
+                 if its instructions are needed]{note}",
+                skill.len()
+            )
+        );
+        let plugin = t.content(p);
+        assert!(plugin.starts_with("[trimmed: plugin fs:read__all /srv/x (step 2, 5023 bytes) — began: line one line two ppp"), "{plugin}");
+        assert!(plugin.ends_with("p…]") && plugin.len() < 300, "{plugin}");
+        assert_eq!(t.content(small), "42 bytes", "short output is cheaper than a stub");
+        assert_eq!(r.rerunnable.len(), 2);
+        assert_eq!(r.rerunnable[0], ("load_skill".to_string(), json!({"name":"rust"})));
+
+        // Already compacted: nothing left to do.
+        let before = t.messages.clone();
+        assert_eq!(t.trim_all().stubbed(), 0);
+        assert_eq!(t.messages, before);
     }
 
     #[test]
@@ -823,9 +935,11 @@ mod tests {
                 t.step("run_shell", json!({"command": format!("cargo test {}", text(3000))}), true, &text(3000));
                 t.step("run_shell", build(1), false, &text(3000));
                 t.step("run_shell", build(1), false, &text(3000));
+                t.step("load_skill", json!({"name": text(300)}), true, &format!("# s\n\n## {}", text(3000)));
+                t.step("mcp__fs__read", json!({"x": text(300)}), true, &text(3000));
                 t.pad();
                 let r = t.trim_all(); // a bad cut would panic
-                assert_eq!(r.tiers, [0, 0, 1, 1, 1, 1, 1], "{ch} {shift}");
+                assert_eq!(r.tiers, [0, 0, 1, 1, 2, 1, 1, 1], "{ch} {shift}");
                 assert!(!t.messages.iter().any(|m| m.to_string().contains('\u{FFFD}')));
             }
         }
@@ -851,7 +965,7 @@ mod tests {
 
     #[test]
     fn log_line_format() {
-        let r = TrimReport { before: 900, after: 500, tiers: [2, 0, 5, 0, 0, 0, 1], ..Default::default() };
+        let r = TrimReport { before: 900, after: 500, tiers: [2, 0, 5, 0, 0, 0, 0, 1], ..Default::default() };
         assert_eq!(r.log_line("s", 7), "trim session=s step=7 before=900 after=500 stubbed=8 tiers=1:2,3:5,args:1");
     }
 }

@@ -259,6 +259,72 @@ fn spinner_text(live: &Live) -> String {
     }
 }
 
+/// Redraw at most this often while events stream in (~30 fps).
+const FRAME: Duration = Duration::from_millis(33);
+/// Redraw at least this often during a turn, so the elapsed time keeps moving.
+const TICK: Duration = Duration::from_millis(100);
+/// Longest wait for daemon events before the keyboard is polled again.
+const INPUT_POLL: Duration = Duration::from_millis(30);
+/// Daemon events taken from the channel between two keyboard polls.
+const MAX_BATCH: usize = 256;
+
+/// Decides when the dock is repainted, so a burst of deltas costs one frame instead of one
+/// repaint each, and keystrokes never wait behind a backlog of repaints.
+#[derive(Default)]
+struct FramePacer {
+    last: Option<Instant>,
+    dirty: bool,
+}
+
+impl FramePacer {
+    /// Something changed; it can wait for the next frame.
+    fn mark(&mut self) {
+        self.dirty = true;
+    }
+    /// Repaint right away (keystrokes, new stream rows).
+    fn urgent(&mut self) {
+        self.last = None;
+    }
+    fn next_due(&self) -> Option<Instant> {
+        self.last.map(|t| t + if self.dirty { FRAME } else { TICK })
+    }
+    fn due(&self, now: Instant) -> bool {
+        self.next_due().is_none_or(|t| now >= t)
+    }
+    fn drawn(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.dirty = false;
+    }
+    /// How long to wait for daemon events.
+    fn wait(&self, now: Instant) -> Duration {
+        self.next_due().map_or(Duration::ZERO, |t| t.saturating_duration_since(now)).min(INPUT_POLL)
+    }
+}
+
+/// Queue `ev`, merging a text delta into a directly preceding one of the same kind.
+fn push_coalesced(inbox: &mut VecDeque<DaemonEvent>, ev: DaemonEvent) {
+    match (inbox.back_mut(), ev) {
+        (Some(DaemonEvent::ThinkingDelta { text, .. }), DaemonEvent::ThinkingDelta { text: more, .. })
+        | (Some(DaemonEvent::AssistantDelta { text, .. }), DaemonEvent::AssistantDelta { text: more, .. }) => {
+            text.push_str(&more)
+        }
+        (_, ev) => inbox.push_back(ev),
+    }
+}
+
+/// Queue `first` plus whatever else already arrived: at most [`MAX_BATCH`] events, and nothing
+/// past a turn terminator, so events after the turn stay in the channel.
+fn fill_inbox(inbox: &mut VecDeque<DaemonEvent>, first: DaemonEvent, rx: &mut mpsc::UnboundedReceiver<DaemonEvent>) {
+    push_coalesced(inbox, first);
+    for _ in 1..MAX_BATCH {
+        if matches!(inbox.back(), Some(DaemonEvent::TurnComplete { .. } | DaemonEvent::TurnCancelled { .. })) {
+            return;
+        }
+        let Ok(ev) = rx.try_recv() else { return };
+        push_coalesced(inbox, ev);
+    }
+}
+
 /// Placeholder shown in the empty composer while a turn runs.
 const BUSY_PLACEHOLDER: &str = "Type to queue your next prompt · Esc cancels";
 
@@ -301,6 +367,7 @@ fn dock_view(app: &mut App, live: &Live, w: usize, term_rows: usize) -> DockView
     let mode_seg = ui::paint(mode, if app.mode == Mode::Autopilot { ui::YELLOW } else { ui::CREAM });
     let info = ui::StatusInfo {
         model: &app.model,
+        cwd: &app.cwd,
         used: app.used,
         max: app.max,
         tps: app.last_tps,
@@ -314,27 +381,39 @@ fn dock_view(app: &mut App, live: &Live, w: usize, term_rows: usize) -> DockView
         RunState::Working => "working",
         RunState::Cancelling => "cancelling",
     };
-    // The status bar must keep its mandatory fields (model, `⚡ pc: ARMED`, run state) even at
-    // 50 cols — that is what used to get squeezed out. The hotkey hint is the flexible tail:
-    // the status bar gets the room left after mode + hint, grown until the mandatory fields
-    // survive (never beyond what mode alone leaves); the hint clamps to whatever remains.
+    // The hotkey hint is the flexible tail: the status bar gets the room left after mode + hint,
+    // grown (never beyond what mode alone leaves) until it shows cwd, context % and elapsed; if
+    // they cannot all fit, context % and elapsed; and always the run state and `⚡ pc: ARMED`,
+    // even at 50 cols. The hint clamps to whatever remains.
     let hint_w = ui::vis_width(footer_hint);
     let mode_w = ui::vis_width(mode);
     let tight = w.saturating_sub(mode_w + hint_w + 6);
-    let cap = w.saturating_sub(mode_w + 6);
-    let keeps_mandatory = |room: usize| {
+    let cap = w.saturating_sub(mode_w + 3);
+    let elapsed = elapsed_ms.map(ui::fmt_dur).unwrap_or_default();
+    let cwd = ui::cwd_base(&app.cwd);
+    // How much of the wanted fields a status bar `room` wide shows: 3 = everything.
+    let level = |room: usize| -> u8 {
         let p = ui::plain(&ui::status_bar(&info, room));
-        p.contains(state_word) && (!app.pc_armed || p.contains("pc: ARMED"))
+        if !p.contains(state_word) || (app.pc_armed && !p.contains("pc: ARMED")) {
+            0
+        } else if !p.contains('%') || !p.contains(&elapsed) {
+            1
+        } else if !p.contains(&format!("{} · ", cwd)) {
+            2
+        } else {
+            3
+        }
     };
-    let status_room = if keeps_mandatory(tight) {
-        tight
-    } else {
-        (tight..=cap).find(|&room| keeps_mandatory(room)).unwrap_or(cap)
-    };
+    let best = level(cap);
+    let status_room = (tight..cap).find(|&room| level(room) >= best).unwrap_or(cap);
     let status = ui::status_bar(&info, status_room);
     let hint_room = w.saturating_sub(mode_w + 3 + ui::vis_width(&status) + 3);
-    let hint = if hint_room >= hint_w { ui::dim(footer_hint) } else { ui::dim(&ui::clamp_str(footer_hint, hint_room)) };
-    rows.push(ui::clamp_line(&format!("{} · {}   {}", mode_seg, status, hint), w));
+    let mut footer = format!("{} · {}", mode_seg, status);
+    if hint_room >= 9 {
+        // Room for at least `esc stop…`.
+        footer.push_str(&format!("   {}", ui::dim(&ui::clamp_str(footer_hint, hint_room))));
+    }
+    rows.push(ui::clamp_line(&footer, w));
     DockView {
         rows,
         cursor_row,
@@ -834,6 +913,14 @@ impl ToolActivity {
         let target = tool_display_target(tool, args).unwrap_or_default();
         let meta = tool_meta(tool, output);
         let category = group_kind(tool);
+        if success && tool == "patch_file" {
+            // Every edit shows its own diff, so patches are not grouped.
+            rows.extend(self.group.take_row(w));
+            let args: Value = serde_json::from_str(args).unwrap_or_default();
+            let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+            rows.extend(ui::patch_rows(&target, text("old_string"), text("new_string"), w));
+            return rows;
+        }
         if !success {
             if let Some(row) = self.group.take_row(w) {
                 rows.push(row);
@@ -889,11 +976,97 @@ async fn run_turn(app: &mut App, conn: &mut Conn, dock: &mut Dock, out: &mut imp
     let mut steps: u8 = 0;
     // A force-reset turn may still deliver its terminator late: ignore exactly one.
     let mut skip_terminator = std::mem::take(&mut app.stale_end);
+    let mut inbox: VecDeque<DaemonEvent> = VecDeque::new();
+    let mut pacer = FramePacer::default();
 
     loop {
+        // Events already received are applied first; the keyboard is polled between batches.
+        if let Some(ev) = inbox.pop_front() {
+            pacer.mark();
+            if apply_state_event(app, &ev) {
+                continue;
+            }
+            if !matches!(ev, DaemonEvent::ThinkingDelta { .. } | DaemonEvent::AssistantDelta { .. }) {
+                pacer.urgent();
+            }
+            let w = ui::term_cols().max(20);
+            match ev {
+                DaemonEvent::PlanSummary { steps: s, .. } => {
+                    steps = s;
+                }
+                DaemonEvent::ThinkingDelta { text, .. } => live.reasoning.push_str(&text),
+                DaemonEvent::AssistantDelta { text, .. } => {
+                    live.answer.push_str(&text);
+                    last_answer.push_str(&text);
+                }
+                DaemonEvent::ToolStarted { call_id, tool, args, .. } => {
+                    // Prose before a tool call is narration (Mentor mode boxes it as guidance).
+                    flush_live(app, dock, out, &mut live, app.mode == Mode::Mentor)?;
+                    last_answer.clear();
+                    live.action = action_label(&tool, &args);
+                    pending.insert(call_id, (tool, args));
+                }
+                DaemonEvent::ToolOutputChunk { .. } => {}
+                DaemonEvent::ToolFinished { call_id, success, output, .. } => {
+                    let (tool, args) = pending.remove(&call_id).unwrap_or_default();
+                    let target = tool_display_target(&tool, &args).unwrap_or_default();
+                    if success && (tool == "write_file" || tool == "patch_file") && !target.is_empty() && !files.contains(&target) {
+                        files.push(target.clone());
+                    }
+                    if matches!(tool.as_str(), "run_background" | "run_shell") {
+                        for u in local_urls(&output) {
+                            if !urls.contains(&u) {
+                                urls.push(u);
+                            }
+                        }
+                    }
+                    let rows = activity.finished(&tool, &args, success, &output, w);
+                    if !rows.is_empty() {
+                        dock.above(out, &format!("\n{}", rows.join("\n")))?;
+                    }
+                    live.action = THINKING.to_string();
+                }
+                DaemonEvent::FallbackNotice { from_model, to_model, reason, .. } => {
+                    dock.above(out, &ui::fallback_line(&from_model, &to_model, &reason, w))?;
+                }
+                DaemonEvent::ThinkTwicePrompt { call_id, report, .. } => {
+                    flush_live(app, dock, out, &mut live, false)?;
+                    dock.above(out, &ui::think_twice_card(&report, w).join("\n"))?;
+                    live.action = "waiting for approval".to_string();
+                    let decision = read_decision()?;
+                    conn.send(&ClientCmd::ApproveAction {
+                        session_id: app.session_id.clone(),
+                        call_id,
+                        decision,
+                    })
+                    .await?;
+                    live.action = THINKING.to_string();
+                }
+                DaemonEvent::Error { message } => error = Some(message),
+                DaemonEvent::SkillLoaded { name, source, .. } => {
+                    flush_live(app, dock, out, &mut live, false)?;
+                    dock.above(out, &ui::skill_line(&name, &source, w))?;
+                }
+                DaemonEvent::TurnComplete { .. } | DaemonEvent::TurnCancelled { .. } if skip_terminator => {
+                    skip_terminator = false;
+                }
+                DaemonEvent::TurnComplete { steps: n, .. } => {
+                    steps = n;
+                    break;
+                }
+                DaemonEvent::TurnCancelled { steps: n, duration_ms, .. } => {
+                    cancelled = Some((n, duration_ms));
+                    break;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
         // Keep the composer live while the turn streams: typing, `/` popup, queueing on Enter,
         // `Ctrl+T`, and an immediate cancel on Esc / Ctrl+C (which also drops the queue).
         while event::poll(Duration::ZERO)? {
+            pacer.urgent();
             let action = apply_event(&mut app.composer, &mut app.palette, &app.skills, &event::read()?, true);
             if busy_queue_update(&mut app.queue, cancel_sent.is_some(), &action) {
                 cancel_sent = Some(Instant::now());
@@ -913,92 +1086,20 @@ async fn run_turn(app: &mut App, conn: &mut Conn, dock: &mut Dock, out: &mut imp
             break;
         }
 
-        let w = ui::term_cols().max(20);
-        let v = dock_view(app, &live, w, ui::term_rows());
-        dock.set(v.rows, Some((v.cursor_row, v.cursor_col)));
-        dock.draw(out)?;
+        if pacer.due(Instant::now()) {
+            let v = dock_view(app, &live, ui::term_cols().max(20), ui::term_rows());
+            dock.set(v.rows, Some((v.cursor_row, v.cursor_col)));
+            dock.draw(out)?;
+            pacer.drawn(Instant::now());
+        }
 
-        let ev = match tokio::time::timeout(Duration::from_millis(30), conn.rx.recv()).await {
-            Err(_) => continue,
+        match tokio::time::timeout(pacer.wait(Instant::now()), conn.rx.recv()).await {
+            Err(_) => {}
             Ok(None) => {
                 error = Some("daemon disconnected".to_string());
                 break;
             }
-            Ok(Some(ev)) => ev,
-        };
-        if apply_state_event(app, &ev) {
-            continue;
-        }
-
-        match ev {
-            DaemonEvent::PlanSummary { steps: s, .. } => {
-                steps = s;
-            }
-            DaemonEvent::ThinkingDelta { text, .. } => live.reasoning.push_str(&text),
-            DaemonEvent::AssistantDelta { text, .. } => {
-                live.answer.push_str(&text);
-                last_answer.push_str(&text);
-            }
-            DaemonEvent::ToolStarted { call_id, tool, args, .. } => {
-                // Prose before a tool call is narration (Mentor mode boxes it as guidance).
-                flush_live(app, dock, out, &mut live, app.mode == Mode::Mentor)?;
-                last_answer.clear();
-                live.action = action_label(&tool, &args);
-                pending.insert(call_id, (tool, args));
-            }
-            DaemonEvent::ToolOutputChunk { .. } => {}
-            DaemonEvent::ToolFinished { call_id, success, output, .. } => {
-                let (tool, args) = pending.remove(&call_id).unwrap_or_default();
-                let target = tool_display_target(&tool, &args).unwrap_or_default();
-                if success && (tool == "write_file" || tool == "patch_file") && !target.is_empty() && !files.contains(&target) {
-                    files.push(target.clone());
-                }
-                if matches!(tool.as_str(), "run_background" | "run_shell") {
-                    for u in local_urls(&output) {
-                        if !urls.contains(&u) {
-                            urls.push(u);
-                        }
-                    }
-                }
-                let rows = activity.finished(&tool, &args, success, &output, w);
-                if !rows.is_empty() {
-                    dock.above(out, &format!("\n{}", rows.join("\n")))?;
-                }
-                live.action = THINKING.to_string();
-            }
-            DaemonEvent::FallbackNotice { from_model, to_model, reason, .. } => {
-                dock.above(out, &ui::fallback_line(&from_model, &to_model, &reason, w))?;
-            }
-            DaemonEvent::ThinkTwicePrompt { call_id, report, .. } => {
-                flush_live(app, dock, out, &mut live, false)?;
-                dock.above(out, &ui::think_twice_card(&report, w).join("\n"))?;
-                live.action = "waiting for approval".to_string();
-                let decision = read_decision()?;
-                conn.send(&ClientCmd::ApproveAction {
-                    session_id: app.session_id.clone(),
-                    call_id,
-                    decision,
-                })
-                .await?;
-                live.action = THINKING.to_string();
-            }
-            DaemonEvent::Error { message } => error = Some(message),
-            DaemonEvent::SkillLoaded { name, source, .. } => {
-                flush_live(app, dock, out, &mut live, false)?;
-                dock.above(out, &ui::skill_line(&name, &source, w))?;
-            }
-            DaemonEvent::TurnComplete { .. } | DaemonEvent::TurnCancelled { .. } if skip_terminator => {
-                skip_terminator = false;
-            }
-            DaemonEvent::TurnComplete { steps: n, .. } => {
-                steps = n;
-                break;
-            }
-            DaemonEvent::TurnCancelled { steps: n, duration_ms, .. } => {
-                cancelled = Some((n, duration_ms));
-                break;
-            }
-            _ => {}
+            Ok(Some(ev)) => fill_inbox(&mut inbox, ev, &mut conn.rx),
         }
     }
 
@@ -1604,7 +1705,7 @@ mod tests {
             mode: Mode::Autopilot,
             model: "deepseek/deepseek-v4.1-flash".into(),
             branch: "main".into(),
-            cwd: "/w".into(),
+            cwd: "/srv/proj".into(),
             used: 7_500,
             max: 1_048_576,
             eyes: "off".into(),
@@ -1850,17 +1951,20 @@ mod tests {
                     if pc_armed {
                         assert!(p.contains("pc: ARMED"), "{} cols: {:?}", w, p);
                     }
-                    if w >= 80 || (!pc_armed && state != RunState::Cancelling) {
-                        // Full hotkey hint wherever the pane can hold mode + status + hint.
+                    // cwd, context % and elapsed win over the hotkey hint when space is short.
+                    if w >= 80 || !pc_armed {
+                        assert!(p.contains("1%") && p.contains("0.0s"), "{} cols pc={}: {:?}", w, pc_armed, p);
+                    }
+                    if w >= 80 {
+                        assert!(p.contains(" · proj · ") || p.contains("/srv/proj · "), "{} cols pc={}: {:?}", w, pc_armed, p);
+                    }
+                    if w == 120 {
                         assert!(p.contains("esc stop · ^T thinking"), "{} cols pc={}: {:?}", w, pc_armed, p);
-                    } else {
-                        // 50 cols with pc armed / cancelling: mandatory status fields win, hint keeps its head.
-                        assert!(p.contains("esc"), "{} cols pc={}: {:?}", w, pc_armed, p);
                     }
                 }
             }
         }
-        // Idle (no running turn): `ready` from the last turn, full hint even at 50 cols.
+        // Idle (no running turn): `ready` and the elapsed time of the last turn.
         let mut app = test_app();
         for w in [120usize, 80, 50] {
             let v = dock_view(&mut app, &Live::default(), w, 40);
@@ -1868,7 +1972,8 @@ mod tests {
             assert!(console::measure_text_width(footer) <= w, "{} cols: {:?}", w, ui::plain(footer));
             let p = ui::plain(footer);
             assert!(p.contains("autopilot") && p.contains("ready"), "{} cols: {:?}", w, p);
-            assert!(p.contains("esc stop · ^T thinking"), "{} cols: {:?}", w, p);
+            assert!(p.contains("1%") && p.contains("14.2s"), "{} cols: {:?}", w, p);
+            assert_eq!(p.contains("proj"), w >= 80, "{} cols: {:?}", w, p);
         }
     }
 
@@ -1904,6 +2009,103 @@ mod tests {
         }
         rows.extend(activity.flush(w));
         rows
+    }
+
+    #[test]
+    fn patches_print_their_own_diff_and_flush_the_group() {
+        let patch = r#"{"path":"src/a.rs","old_string":"let x = 1;","new_string":"let x = 2;"}"#;
+        let rows = drive_tool_events(
+            &[
+                ev_start("1", "read_file", r#"{"path":"src/a.rs"}"#),
+                ev_fin("1", true, "ok"),
+                ev_start("2", "patch_file", patch),
+                ev_fin("2", true, "patched"),
+                ev_start("3", "patch_file", patch),
+                ev_fin("3", false, "old_string not found"),
+            ],
+            80,
+        );
+        let p: Vec<String> = rows.iter().map(|r| ui::plain(r)).collect();
+        assert_eq!(
+            p[..4],
+            ["✓ Read src/a.rs", "✓ Edited src/a.rs +1 −1", "  - let x = 1;", "  + let x = 2;"]
+        );
+        assert!(p[4].contains("✗ Failed src/a.rs") && p[5].contains("old_string not found"), "{p:?}");
+        assert_eq!(p.len(), 6, "a failed patch shows no diff");
+    }
+
+    fn think(t: &str) -> DaemonEvent {
+        DaemonEvent::ThinkingDelta { session_id: "s".into(), text: t.into() }
+    }
+    fn say(t: &str) -> DaemonEvent {
+        DaemonEvent::AssistantDelta { session_id: "s".into(), text: t.into() }
+    }
+
+    #[test]
+    fn event_bursts_coalesce_without_losing_text_or_order() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut want = (String::new(), String::new());
+        for i in 0..1000 {
+            want.0.push_str(&format!("t{i}—"));
+            tx.send(think(&format!("t{i}—"))).unwrap();
+        }
+        for i in 0..1000 {
+            want.1.push_str(&format!("a{i}✓"));
+            tx.send(say(&format!("a{i}✓"))).unwrap();
+        }
+        tx.send(ev_start("1", "read_file", "{}")).unwrap();
+        tx.send(say("after")).unwrap();
+        tx.send(DaemonEvent::TurnComplete { session_id: "s".into(), steps: 1 }).unwrap();
+        tx.send(think("next turn")).unwrap();
+
+        let (mut got, mut order, mut batches) = ((String::new(), String::new()), Vec::new(), 0);
+        'all: loop {
+            let mut inbox = VecDeque::new();
+            let first = rx.try_recv().unwrap();
+            fill_inbox(&mut inbox, first, &mut rx);
+            batches += 1;
+            assert!(inbox.len() <= 4, "a burst collapses to a few events: {}", inbox.len());
+            for ev in inbox {
+                match ev {
+                    DaemonEvent::ThinkingDelta { text, .. } => got.0.push_str(&text),
+                    DaemonEvent::AssistantDelta { text, .. } if order.is_empty() => got.1.push_str(&text),
+                    DaemonEvent::AssistantDelta { text, .. } => order.push(text),
+                    DaemonEvent::ToolStarted { .. } => order.push("tool".into()),
+                    DaemonEvent::TurnComplete { .. } => break 'all,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(got, want);
+        assert_eq!(order, ["tool", "after"]);
+        assert_eq!(batches, 2003usize.div_ceil(MAX_BATCH), "input is polled between bounded batches");
+        assert!(matches!(rx.try_recv(), Ok(DaemonEvent::ThinkingDelta { .. })), "later events stay queued");
+    }
+
+    #[test]
+    fn frames_are_throttled_but_input_is_immediate() {
+        let mut p = FramePacer::default();
+        let t0 = Instant::now();
+        assert!(p.due(t0), "first frame");
+        p.drawn(t0);
+        // A steady stream of deltas for one second: ~30 frames, not one per delta.
+        let mut frames = 0;
+        for ms in 1..=1000 {
+            let now = t0 + Duration::from_millis(ms);
+            p.mark();
+            if p.due(now) {
+                frames += 1;
+                p.drawn(now);
+            }
+        }
+        assert_eq!(frames, 1000 / FRAME.as_millis() as usize);
+        // Quiet: only the clock ticks, and waiting never delays a key by more than INPUT_POLL.
+        let t1 = t0 + Duration::from_secs(5);
+        p.drawn(t1);
+        assert!(!p.due(t1 + FRAME) && p.due(t1 + TICK));
+        assert_eq!(p.wait(t1), INPUT_POLL);
+        p.urgent();
+        assert!(p.due(t1) && p.wait(t1).is_zero());
     }
 
     #[test]

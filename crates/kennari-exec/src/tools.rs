@@ -50,6 +50,59 @@ fn resolve(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(cwd.join(p))
 }
 
+/// Environment variable with extra directories `read_file` may read from (colon-separated,
+/// absolute). They are read-only: every other tool stays inside the session cwd.
+pub const EXTRA_READ_ROOTS_ENV: &str = "KENNARI_EXTRA_READ_ROOTS";
+
+/// The usable (existing, absolute) extra read roots, canonicalized.
+pub fn extra_read_roots() -> Vec<PathBuf> {
+    parse_read_roots(&std::env::var(EXTRA_READ_ROOTS_ENV).unwrap_or_default())
+}
+
+fn parse_read_roots(raw: &str) -> Vec<PathBuf> {
+    raw.split(':')
+        .map(str::trim)
+        .filter(|p| Path::new(p).is_absolute())
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect()
+}
+
+/// Resolve a path to read: relative to `cwd` or absolute, `..` allowed. The check runs on the
+/// canonical path, so neither `..` nor a symlink can leave `cwd` and the extra roots.
+fn resolve_read(cwd: &Path, extra_roots: &[PathBuf], raw: &str) -> Result<PathBuf, String> {
+    if raw.starts_with('~') {
+        return Err(format!("path '{}': `~` is not expanded; use an absolute path", raw));
+    }
+    let real = std::fs::canonicalize(cwd.join(raw)).map_err(|e| e.to_string())?;
+    let root = std::fs::canonicalize(cwd).map_err(|e| e.to_string())?;
+    if real.starts_with(&root) || extra_roots.iter().any(|r| real.starts_with(r)) {
+        Ok(real)
+    } else {
+        Err(format!(
+            "path '{}' is outside the session cwd and {}",
+            raw, EXTRA_READ_ROOTS_ENV
+        ))
+    }
+}
+
+/// Resolve a path to write: [`resolve`] plus a symlink check, so a link inside `cwd` cannot
+/// redirect a write elsewhere. The file and its parent directories may not exist yet.
+fn resolve_write(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
+    let path = resolve(cwd, rel)?;
+    let root = std::fs::canonicalize(cwd).map_err(|e| e.to_string())?;
+    let existing = path
+        .ancestors()
+        .find(|p| p.symlink_metadata().is_ok())
+        .ok_or_else(|| format!("path '{}' cannot be resolved", rel))?;
+    // A dangling symlink fails here, which is right: writing through it would create its target.
+    let real = std::fs::canonicalize(existing).map_err(|e| format!("path '{}': {}", rel, e))?;
+    if real.starts_with(&root) {
+        Ok(path)
+    } else {
+        Err(format!("path '{}' links outside the session cwd; writes must stay within it", rel))
+    }
+}
+
 async fn list_dir(cwd: &Path, rel: &str) -> ToolOutcome {
     let dir = match resolve(cwd, rel) {
         Ok(d) => d,
@@ -235,9 +288,9 @@ fn render_read(display: &str, bytes: &[u8], offset: usize, limit: usize) -> Tool
     ToolOutcome::ok(out)
 }
 
-async fn read_file(cwd: &Path, args: &Value) -> ToolOutcome {
+async fn read_file(cwd: &Path, extra_roots: &[PathBuf], args: &Value) -> ToolOutcome {
     let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
-    let path = match resolve(cwd, rel) {
+    let path = match resolve_read(cwd, extra_roots, rel) {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(e),
     };
@@ -252,6 +305,10 @@ async fn read_file(cwd: &Path, args: &Value) -> ToolOutcome {
                 fmt_size(m.len())
             ));
         }
+        // A FIFO or device could block or never end.
+        Ok(m) if !m.is_file() && !m.is_dir() => {
+            return ToolOutcome::err(format!("{} is not a regular file", rel));
+        }
         Ok(_) => {}
         Err(e) => return ToolOutcome::err(e.to_string()),
     }
@@ -262,7 +319,7 @@ async fn read_file(cwd: &Path, args: &Value) -> ToolOutcome {
 }
 
 async fn write_file(cwd: &Path, rel: &str, content: &str) -> ToolOutcome {
-    let path = match resolve(cwd, rel) {
+    let path = match resolve_write(cwd, rel) {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(e),
     };
@@ -278,7 +335,7 @@ async fn write_file(cwd: &Path, rel: &str, content: &str) -> ToolOutcome {
 }
 
 async fn patch_file(cwd: &Path, rel: &str, old: &str, new: &str) -> ToolOutcome {
-    let path = match resolve(cwd, rel) {
+    let path = match resolve_write(cwd, rel) {
         Ok(p) => p,
         Err(e) => return ToolOutcome::err(e),
     };
@@ -556,7 +613,7 @@ async fn execute_inner(
     match tool {
         "list_dir" => list_dir(cwd, s("path")).await,
         "search_files" => search_files(cwd, s("pattern"), s("path")).await,
-        "read_file" => read_file(cwd, args).await,
+        "read_file" => read_file(cwd, &extra_read_roots(), args).await,
         "write_file" => write_file(cwd, s("path"), s("content")).await,
         "patch_file" => patch_file(cwd, s("path"), s("old_string"), s("new_string")).await,
         "run_shell" => {
@@ -1037,6 +1094,72 @@ mod tests {
         assert!(!o.success);
         let o = execute_tool(&dir, "read_file", &json!({"path": "/etc/passwd"})).await;
         assert!(!o.success);
+    }
+
+    /// `<tmp>/<name>/{repo,docs,secret}`, each holding `f.txt`.
+    fn read_scope_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("kennari-{}-{}", name, std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        for d in ["repo/src", "docs", "docs-private", "secret"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+            std::fs::write(base.join(d).join("f.txt"), format!("in {d}\n")).unwrap();
+        }
+        (base.join("repo"), base)
+    }
+
+    #[tokio::test]
+    async fn read_file_is_scoped_to_cwd_plus_extra_roots() {
+        let (repo, base) = read_scope_fixture("scope");
+        let abs = |p: &str| base.join(p).to_string_lossy().to_string();
+        std::os::unix::fs::symlink(base.join("secret/f.txt"), repo.join("leak")).unwrap();
+        std::os::unix::fs::symlink(base.join("docs"), repo.join("docs")).unwrap();
+        let docs = parse_read_roots(&format!("relative::{}:/no/such/dir", abs("docs")));
+        assert_eq!(docs.len(), 1, "only existing absolute roots count: {docs:?}");
+
+        // (path, readable without extra roots, readable with `docs`)
+        for (path, plain, extra) in [
+            ("src/f.txt".to_string(), true, true),
+            ("src/../src/f.txt".into(), true, true),
+            (abs("repo/src/f.txt"), true, true),
+            ("../docs/f.txt".into(), false, true),
+            (abs("docs/f.txt"), false, true),
+            ("docs/f.txt".into(), false, true),
+            (abs("docs/../secret/f.txt"), false, false),
+            (abs("docs-private/f.txt"), false, false),
+            ("../secret/f.txt".into(), false, false),
+            ("leak".into(), false, false),
+            ("~/f.txt".into(), false, false),
+        ] {
+            for (roots, want) in [(&[][..], plain), (&docs[..], extra)] {
+                let o = read_file(&repo, roots, &json!({ "path": path })).await;
+                assert_eq!(o.success, want, "{path} with {roots:?}: {}", o.output);
+            }
+        }
+        // Ranges work the same in an extra root.
+        let o = read_file(&repo, &docs, &json!({"path": abs("docs/f.txt"), "offset": 2})).await;
+        assert!(!o.success && o.output.contains("past the end"), "{}", o.output);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn writes_never_leave_the_cwd() {
+        let (repo, base) = read_scope_fixture("writes");
+        std::os::unix::fs::symlink(base.join("docs"), repo.join("docs")).unwrap();
+        std::os::unix::fs::symlink(base.join("docs/new.txt"), repo.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(repo.join("src"), repo.join("inner")).unwrap();
+        let abs = base.join("docs/f.txt").to_string_lossy().to_string();
+        for path in [abs.as_str(), "../docs/f.txt", "docs/f.txt", "docs/sub/new.txt", "dangling"] {
+            let w = write_file(&repo, path, "x").await;
+            assert!(!w.success, "write {path}: {}", w.output);
+            let p = patch_file(&repo, path, "in", "x").await;
+            assert!(!p.success, "patch {path}: {}", p.output);
+        }
+        assert_eq!(std::fs::read_to_string(base.join("docs/f.txt")).unwrap(), "in docs\n");
+        assert!(!base.join("docs/new.txt").exists() && !base.join("docs/sub").exists());
+        // New directories and links that stay inside still work.
+        assert!(write_file(&repo, "a/b/c.txt", "x").await.success);
+        assert!(patch_file(&repo, "inner/f.txt", "in", "at").await.success);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[tokio::test]
