@@ -14,6 +14,7 @@
 //!   model response across all failover attempts. Hitting it is terminal ([`TurnTimedOut`]).
 
 use crate::config::Config;
+use crate::context;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use kennari_protocol::DaemonEvent;
@@ -190,6 +191,8 @@ pub struct LlmClient {
     idle: std::time::Duration,
     /// Hard wall-clock limit for one complete model response (all failover attempts).
     turn_timeout: std::time::Duration,
+    /// Cap on a turn's prompt tokens (`KENNARI_TURN_CTX_BUDGET`).
+    turn_budget: usize,
 }
 
 impl LlmClient {
@@ -199,6 +202,7 @@ impl LlmClient {
             config,
             idle: stream_timeout_from_env(),
             turn_timeout: turn_timeout_from_env(),
+            turn_budget: context::turn_budget_from_env(),
         }
     }
 
@@ -223,6 +227,18 @@ impl LlmClient {
     pub fn with_stream_timeout(mut self, idle: std::time::Duration) -> Self {
         self.idle = idle;
         self
+    }
+
+    /// Override the per-turn prompt cap (tests).
+    #[cfg(test)]
+    pub fn with_turn_budget(mut self, tokens: usize) -> Self {
+        self.turn_budget = tokens;
+        self
+    }
+
+    /// Prompt tokens one request may use, sized for the smallest window in the failover chain.
+    pub fn prompt_budget(&self) -> usize {
+        context::budget(self.config.min_ctx(), self.turn_budget)
     }
 
     pub fn model(&self) -> &str {

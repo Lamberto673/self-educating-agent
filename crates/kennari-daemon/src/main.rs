@@ -3,6 +3,7 @@
 
 mod agent;
 mod config;
+mod context;
 mod guard;
 mod llm;
 mod plugins;

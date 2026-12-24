@@ -158,6 +158,15 @@ impl LoopGuard {
         Check { kind, verdict, key }
     }
 
+    /// The output of this call was trimmed from the context, so running it once more is
+    /// legitimate: drop its oldest occurrence from the repeat window.
+    pub fn forget(&mut self, tool: &str, args: &Value) {
+        let key = call_key(tool, args);
+        if let Some(i) = self.window.iter().position(|e| e.key == key) {
+            self.window.remove(i);
+        }
+    }
+
     /// Record how a call ended. Blocked calls count as failures that did not run.
     pub fn record(&mut self, check: &Check, success: bool) {
         let blocked = matches!(check.verdict, Verdict::Block(_));
@@ -602,5 +611,15 @@ mod tests {
     fn neutral_tools_do_not_count() {
         assert_eq!(classify("load_skill", &json!({})), Kind::Other);
         assert_eq!(classify("mcp__x__y", &json!({})), Kind::Other);
+    }
+
+    #[test]
+    fn a_trimmed_read_may_be_run_again() {
+        let mut g = LoopGuard::new();
+        let args = json!({"path":"a.rs"});
+        assert_eq!(g.check("read_file", &args).verdict, Verdict::Run);
+        g.forget("read_file", &args);
+        assert_eq!(g.check("read_file", &args).verdict, Verdict::Run);
+        assert!(matches!(g.check("read_file", &args).verdict, Verdict::RunWithNote(_)));
     }
 }

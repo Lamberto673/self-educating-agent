@@ -102,6 +102,12 @@ impl Config {
         }
     }
 
+    /// Smallest context window in the failover chain: a prompt that fits it fits every model that
+    /// may end up answering.
+    pub fn min_ctx(&self) -> usize {
+        self.model_chain().iter().map(|m| self.ctx_for(m)).min().unwrap_or(self.ctx_max)
+    }
+
     /// The ordered model list sent to OpenRouter: primary first, then each fallback.
     pub fn model_chain(&self) -> Vec<String> {
         let mut chain = vec![self.model.clone()];
@@ -250,6 +256,20 @@ fallback_providers:
         assert_eq!(chain[0], DEFAULT_MODEL);
         assert!(chain.contains(&"z-ai/glm-5.3-flash".to_string()));
         assert_eq!(chain.len(), 3);
+    }
+
+    #[test]
+    fn min_ctx_is_the_smallest_window_in_the_chain() {
+        let mut cfg = Config {
+            api_key: String::new(),
+            base_url: DEFAULT_BASE_URL.into(),
+            model: DEFAULT_MODEL.into(),
+            fallback_providers: default_fallbacks(),
+            ctx_max: LARGE_CTX_MAX,
+        };
+        assert_eq!(cfg.min_ctx(), LARGE_CTX_MAX);
+        cfg.fallback_providers[1].model = "some/unknown".into();
+        assert_eq!(cfg.min_ctx(), DEFAULT_CTX_MAX);
     }
 
     #[test]

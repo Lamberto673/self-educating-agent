@@ -4,6 +4,7 @@
 //! tools or the step budget is exhausted. Tool calls pass through the Risk Gate; Think-Twice calls
 //! await an out-of-band `Decision`. Cancellation is cooperative via `CancellationToken`.
 
+use crate::context;
 use crate::guard::{LoopGuard, StepVerdict, Verdict};
 use crate::llm::{self, LlmClient};
 use crate::plugins;
@@ -283,6 +284,9 @@ pub async fn run_turn(ctx: TurnCtx) {
     let mut cancelled = false;
     // Deterministic loop / progress guardrails (see `guard.rs`).
     let mut guard = LoopGuard::new();
+    // Prompt size tracking for per-turn trimming (see `context.rs`).
+    let mut est = context::Estimate::new();
+    let budget = ctx.llm.prompt_budget();
     // Why the turn ended without a final answer, if it did (sent as `Error` before `TurnComplete`).
     let mut stop: Option<TurnEnd> = None;
 
@@ -318,6 +322,19 @@ pub async fn run_turn(ctx: TurnCtx) {
             planned = true;
         }
 
+        let trimmed = context::trim(&mut messages, budget, &est);
+        if trimmed.triggered {
+            eprintln!("{}", trimmed.log_line(&session_id, tracker.taken().into()));
+        }
+        // The stubs invite the model to re-run these, so the guard must not call that a repeat.
+        for (tool, args) in &trimmed.rerunnable {
+            guard.forget(tool, args);
+        }
+        if trimmed.exhausted() {
+            stop = Some(TurnEnd::Stopped(trimmed.exhausted_message()));
+            break;
+        }
+
         let turn = match ctx
             .llm
             .stream_turn(&session_id, &messages, &specs, &events, &ctx.cancel)
@@ -337,6 +354,7 @@ pub async fn run_turn(ctx: TurnCtx) {
         if turn.tool_calls.is_empty() {
             break;
         }
+        est.observe(turn.prompt_tokens, &messages);
 
         // Some providers omit tool-call ids. Assign unique ones *before* echoing the assistant
         // message, so every `tool` result references an id the model actually emitted.
@@ -375,6 +393,7 @@ pub async fn run_turn(ctx: TurnCtx) {
                         success: false,
                         output: msg.clone(),
                     });
+                    est.record_result(messages.len(), false, msg.len());
                     messages.push(tool_message(&call_id, &with_note(&msg, note.as_deref())));
                     guard.record(&check, false);
                     continue;
@@ -395,6 +414,7 @@ pub async fn run_turn(ctx: TurnCtx) {
                     success: false,
                     output: msg.clone(),
                 });
+                est.record_result(messages.len(), false, 0); // all guard note, no tool output
                 messages.push(tool_message(&call_id, msg));
                 guard.record(&check, false);
                 continue;
@@ -426,7 +446,9 @@ pub async fn run_turn(ctx: TurnCtx) {
                     success,
                     output: truncate(&output, 8000),
                 });
-                messages.push(tool_message(&call_id, &with_note(&truncate(&output, 8000), note.as_deref())));
+                let shown = truncate(&output, 8000);
+                est.record_result(messages.len(), success, shown.len());
+                messages.push(tool_message(&call_id, &with_note(&shown, note.as_deref())));
                 guard.record(&check, success);
                 continue;
             }
@@ -451,6 +473,7 @@ pub async fn run_turn(ctx: TurnCtx) {
                     success: false,
                     output: msg.to_string(),
                 });
+                est.record_result(messages.len(), false, msg.len());
                 messages.push(tool_message(&call_id, msg));
                 guard.record(&check, false);
                 continue;
@@ -502,10 +525,9 @@ pub async fn run_turn(ctx: TurnCtx) {
                 output: truncate(&outcome.output, 8000),
             });
 
-            messages.push(tool_message(
-                &call_id,
-                &with_note(&model_output(&call.name, &outcome.output), note.as_deref()),
-            ));
+            let shown = model_output(&call.name, &outcome.output);
+            est.record_result(messages.len(), outcome.success, shown.len());
+            messages.push(tool_message(&call_id, &with_note(&shown, note.as_deref())));
             guard.record(&check, outcome.success);
 
             if ctx.cancel.is_cancelled() {
@@ -841,6 +863,22 @@ mod tests {
     async fn mock_repeating(
         calls: Vec<(&'static str, &'static str, &'static str)>,
     ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<Value>>>) {
+        mock_scripted(move |_| {
+            let calls = calls.iter().map(|(i, n, a)| (i.to_string(), n.to_string(), a.to_string())).collect();
+            (calls, 0)
+        })
+        .await
+    }
+
+    /// `(id, name, args_json)` calls to answer with, and the `prompt_tokens` to report (0 = none).
+    type Reply = (Vec<(String, String, String)>, usize);
+
+    /// A mock that answers the n-th request (from 0) with `script(n)` and records each request
+    /// body. No calls means a final answer.
+    async fn mock_scripted(
+        script: impl Fn(usize) -> Reply + Send + Sync + 'static,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<Value>>>) {
+        let script = Arc::new(script);
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -848,7 +886,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = l.accept().await else { return };
-                let calls = calls.clone();
+                let script = Arc::clone(&script);
                 let log = Arc::clone(&log);
                 tokio::spawn(async move {
                     // Read headers, then exactly Content-Length bytes of body.
@@ -869,15 +907,25 @@ mod tests {
                         if n == 0 { break; }
                         buf.extend_from_slice(&chunk[..n]);
                     }
-                    if let Ok(v) = serde_json::from_slice::<Value>(&buf[body_start..]) {
-                        log.lock().unwrap().push(v);
-                    }
+                    let n = {
+                        let mut log = log.lock().unwrap();
+                        log.push(serde_json::from_slice::<Value>(&buf[body_start..]).expect("request body is JSON"));
+                        log.len() - 1
+                    };
+                    let (calls, prompt_tokens) = script(n);
                     let tcs: Vec<Value> = calls.iter().enumerate().map(|(i, (id, name, args))| {
                         let mut tc = json!({"index": i, "function": {"name": name, "arguments": args}});
                         if !id.is_empty() { tc["id"] = json!(id); }
                         tc
                     }).collect();
-                    let delta = json!({"choices":[{"delta":{"tool_calls": tcs}}]});
+                    let mut delta = json!({"choices":[{"delta": if tcs.is_empty() {
+                        json!({"content": "done"})
+                    } else {
+                        json!({"tool_calls": tcs})
+                    }}]});
+                    if prompt_tokens > 0 {
+                        delta["usage"] = json!({"prompt_tokens": prompt_tokens, "completion_tokens": 1});
+                    }
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n",
                         delta
@@ -949,6 +997,48 @@ mod tests {
         let result_ids: Vec<&str> = results.iter().map(|m| m["tool_call_id"].as_str().unwrap()).collect();
         assert_eq!(ids, result_ids);
         assert!(results[1]["content"].as_str().unwrap().contains("invalid JSON arguments"));
+    }
+
+    /// A distinct ~8 KB non-exploration command per step.
+    fn noisy_step(n: usize) -> Vec<(String, String, String)> {
+        let args = json!({"command": format!("sh -c 'printf \"%08000d\" {n}'")}).to_string();
+        vec![(format!("c{n}"), "run_shell".into(), args)]
+    }
+
+    #[tokio::test]
+    async fn long_turn_stays_under_the_context_budget() {
+        const BUDGET: usize = 20_000;
+        let (addr, seen) = mock_scripted(|n| (if n < 40 { noisy_step(n) } else { Vec::new() }, 0)).await;
+        let (ctx, rx, _cancel) = turn_ctx_with(addr, |c| c.with_turn_budget(BUDGET));
+        let evs = all_events(ctx, rx).await;
+        assert_eq!(assert_clean_end(&evs), Vec::<String>::new());
+        assert!(matches!(evs.last(), Some(DaemonEvent::TurnComplete { steps: 41, .. })), "{:?}", evs.last());
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 41);
+        for (i, r) in reqs.iter().enumerate() {
+            let m = r["messages"].as_array().unwrap();
+            assert_eq!(m.len(), 2 + 2 * i, "no message is ever dropped");
+            let tokens = context::Estimate::new().tokens(m);
+            assert!(tokens <= BUDGET * 80 / 100, "request {i}: ~{tokens} tokens");
+        }
+        let last = reqs.last().unwrap()["messages"].as_array().unwrap();
+        assert!(last[3]["content"].as_str().unwrap().starts_with("[trimmed "), "{}", last[3]);
+        assert!(!last.last().unwrap()["content"].as_str().unwrap().contains("[trimmed "));
+    }
+
+    #[tokio::test]
+    async fn exhausted_context_budget_stops_the_turn_cleanly() {
+        // The provider reports a prompt far larger than bytes / 4 suggests; nothing is trimmable.
+        let (addr, seen) = mock_scripted(|n| (noisy_step(n), 500_000)).await;
+        let (ctx, rx, _cancel) = turn_ctx(addr);
+        let evs = all_events(ctx, rx).await;
+        let errors = assert_clean_end(&evs);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("context budget exhausted: ~50"), "{}", errors[0]);
+        assert!(errors[0].ends_with("the last 3 steps alone exceed it"), "{}", errors[0]);
+        assert!(matches!(evs.last(), Some(DaemonEvent::TurnComplete { .. })));
+        assert_eq!(seen.lock().unwrap().len(), 1, "the over-budget request was never sent");
     }
 
     #[test]
