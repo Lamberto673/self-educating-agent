@@ -352,7 +352,7 @@ fn dock_view(app: &mut App, live: &Live, w: usize, term_rows: usize) -> DockView
         rows.push(queued);
     }
     rows.push(ui::spinner_row(&spinner_text(live), w));
-    rows.push(ui::rule_line(w));
+    rows.push(ui::rule_line(w, live.state()));
     let cursor_row = rows.len();
     let placeholder = if busy { BUSY_PLACEHOLDER } else { ui::PLACEHOLDER };
     let (row, col) = ui::composer_row(&input, app.composer.cursor, w, placeholder);
@@ -364,7 +364,7 @@ fn dock_view(app: &mut App, live: &Live, w: usize, term_rows: usize) -> DockView
     };
     let footer_hint = "esc stop · ^T thinking";
     let mode = ui::mode_name(app.mode);
-    let mode_seg = ui::paint(mode, if app.mode == Mode::Autopilot { ui::YELLOW } else { ui::CREAM });
+    let mode_seg = ui::mode_badge(app.mode);
     let info = ui::StatusInfo {
         model: &app.model,
         cwd: &app.cwd,
@@ -641,7 +641,7 @@ fn toggle_think(app: &mut App, dock: &mut Dock, out: &mut impl Write) -> Result<
     app.think_expanded = !app.think_expanded;
     let w = ui::term_cols().max(20);
     let state = if app.think_expanded { "expanded" } else { "collapsed" };
-    dock.above(out, &format!("{} {}", ui::dim("thinking →"), ui::bold(state, ui::SLATE)))?;
+    dock.above(out, &format!("{} {}", ui::dim("thinking →"), ui::bold(state, ui::MUTED)))?;
     if app.think_expanded && !app.last_thinking.trim().is_empty() {
         dock.above(out, &ui::reasoning_block(&app.last_thinking, w).join("\n"))?;
     }
@@ -855,9 +855,9 @@ fn flush_live(
     if !live.answer.trim().is_empty() {
         let text = std::mem::take(&mut live.answer);
         let rows = if guidance { ui::mentor_box(&text, w) } else {
-            let mut rows = vec![ui::paint(&format!("── kennari {}", "─".repeat(w.saturating_sub(11))), ui::BORDER)];
+            let mut rows = vec![ui::open_top(&ui::bold("kennari", ui::MAUVE), w, ui::Frame::Idle)];
             rows.extend(ui::answer_block(&text, w));
-            rows.push(ui::paint(&"─".repeat(w), ui::BORDER));
+            rows.push(ui::open_bottom("", w, ui::Frame::Idle));
             rows
         };
         dock.above(out, &format!("\n{}\n", rows.join("\n")))?;
@@ -889,7 +889,7 @@ impl ToolGroup {
             let noun = match self.category { "Read" => "files", "Ran" => "commands", "Edited" => "files", _ => "actions" };
             format!("{} {} ▸", self.count, noun)
         };
-        let row = ui::clamp_line(&format!("{} {} {}", ui::paint("✓", ui::GREEN), ui::bold(self.category, ui::CREAM), ui::paint(&detail, ui::CREAM)), w);
+        let row = ui::clamp_line(&format!("{} {} {}", ui::paint("✓", ui::SANDY), ui::bold(self.category, ui::CREAM), ui::paint(&detail, ui::CREAM)), w);
         *self = Self::default();
         Some(row)
     }
@@ -898,7 +898,7 @@ impl ToolGroup {
 /// Zone-1 rows produced by finished tool calls, kept I/O-free so the grouping rules are
 /// unit-testable with real `ToolStarted`/`ToolFinished` events. Consecutive successes of one
 /// category accumulate into a single [`ToolGroup`] row; a category change, an `Other` tool, or
-/// any failure flushes the pending group first, and a failure prints as separate red rows
+/// any failure flushes the pending group first, and a failure prints as its own error panel
 /// carrying the exit status and the first stderr line.
 #[derive(Default)]
 struct ToolActivity {
@@ -925,17 +925,17 @@ impl ToolActivity {
             if let Some(row) = self.group.take_row(w) {
                 rows.push(row);
             }
-            let header = format!("✗ Failed {}{}", target, if meta.is_empty() { String::new() } else { format!(" · {}", meta) });
+            let verb = if output.starts_with("[kennari guard]") { "Blocked" } else { "Failed" };
+            let header = format!("✗ {} {}{}", verb, target, if meta.is_empty() { String::new() } else { format!(" · {}", meta) });
             let detail = output
                 .split_once("stderr:\n")
                 .map(|(_, s)| s.trim())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(output.trim());
-            rows.push(ui::paint(&ui::clamp_str(&header, w), ui::RED));
-            rows.push(format!(
-                "  │ {}",
-                ui::paint(&ui::clamp_str(detail.lines().next().unwrap_or(""), w.saturating_sub(4)), ui::RED)
-            ));
+            let w = ui::box_width(w);
+            let detail = ui::clamp_str(detail.lines().next().unwrap_or(""), w.saturating_sub(3));
+            rows.push(ui::open_top(&ui::bold(&ui::clamp_str(&header, w.saturating_sub(4)), ui::CORAL), w, ui::Frame::Error));
+            rows.push(ui::open_bottom(&ui::paint(&detail, ui::CORAL), w, ui::Frame::Error));
         } else {
             if self.group.count > 0 && (self.group.category != category || category == "Other") {
                 if let Some(row) = self.group.take_row(w) {
@@ -1386,7 +1386,7 @@ async fn main() -> Result<()> {
     info.eyes = &eyes;
     let home = ui::home_screen(&info, ui::term_cols(), ui::term_rows());
     if splash {
-        write!(out, "{}\r\n", ui::splash().join("\r\n"))?;
+        write!(out, "{}\r\n", ui::splash(ui::term_cols()).join("\r\n"))?;
     }
     write!(out, "{}\r\n", home.join("\r\n"))?;
     out.flush()?;
@@ -1427,7 +1427,7 @@ async fn main() -> Result<()> {
                     app.mode = m;
                     dock.above(
                         &mut out,
-                        &format!("{} {}", ui::dim("mode →"), ui::bold(ui::mode_name(m), ui::BLAZE)),
+                        &format!("{} {}", ui::dim("mode →"), ui::mode_badge(m)),
                     )?;
                 } else {
                     dock.above(&mut out, &ui::dim("usage: /mode autopilot|copilot|mentor"))?;
@@ -1479,11 +1479,11 @@ async fn main() -> Result<()> {
                 let msg = if enabled {
                     format!(
                         "{} {}",
-                        ui::bold("⚡ PC control ARMED", ui::RED),
+                        ui::bold("⚡ PC control ARMED", ui::CORAL),
                         ui::dim("— desktop actions now require a Think-Twice approval each")
                     )
                 } else {
-                    format!("{} {}", ui::dim("pc control →"), ui::paint("off", ui::OLIVE))
+                    format!("{} {}", ui::dim("pc control →"), ui::paint("off", ui::MUTED))
                 };
                 dock.above(&mut out, &msg)?;
             }
@@ -1520,7 +1520,7 @@ async fn main() -> Result<()> {
                 } else if info {
                     match app.skills.iter().find(|s| s.name == name) {
                         Some(s) => dock.above(&mut out, &ui::skill_info_box(s, w).join("\n"))?,
-                        None => dock.above(&mut out, &ui::paint(&format!("no skill named `{}`", name), ui::RED))?,
+                        None => dock.above(&mut out, &ui::paint(&format!("no skill named `{}`", name), ui::CORAL))?,
                     }
                 } else {
                     app.pinned_skill = Some(name.clone());
@@ -1551,7 +1551,7 @@ async fn main() -> Result<()> {
             Some(Slash::Unknown(cmd)) => {
                 dock.above(
                     &mut out,
-                    &format!("{} {}", ui::paint(&format!("unknown command {}", cmd), ui::RED), ui::dim("— try /help")),
+                    &format!("{} {}", ui::paint(&format!("unknown command {}", cmd), ui::CORAL), ui::dim("— try /help")),
                 )?;
             }
             Some(Slash::Send) | None => {
@@ -1627,14 +1627,14 @@ fn hardware_report(p: &HardwareProfile) -> String {
     };
     let gpu = p.gpu.clone().unwrap_or_else(|| "none (CPU)".to_string());
     let mut lines = vec![
-        format!("{}", ui::bold("◈ HARDWARE", ui::BLAZE)),
-        format!("{} {} {} {}", ui::dim("backend:"), ui::paint(backend, ui::CREAM), ui::dim("· gpu:"), ui::paint(&gpu, ui::SANDY)),
-        format!("{} {} MB {}", ui::dim("vram:"), p.vram_mb, ui::dim(&format!("· ram: {} MB", p.ram_mb))),
-        format!("{} {} {} {}", ui::dim("vision tier:"), ui::paint(&p.tier, ui::SANDY), ui::dim("· model:"), ui::paint(&p.model, ui::CREAM)),
-        format!("{} {}", ui::dim("ollama:"), ui::paint(&p.ollama, ui::CREAM)),
+        format!("{}", ui::bold("◈ HARDWARE", ui::SANDY)),
+        format!("{} {} {} {}", ui::label("backend:"), ui::paint(backend, ui::CREAM), ui::dim("· gpu:"), ui::paint(&gpu, ui::SANDY)),
+        format!("{} {} MB {}", ui::label("vram:"), p.vram_mb, ui::dim(&format!("· ram: {} MB", p.ram_mb))),
+        format!("{} {} {} {}", ui::label("vision tier:"), ui::paint(&p.tier, ui::SANDY), ui::dim("· model:"), ui::paint(&p.model, ui::CREAM)),
+        format!("{} {}", ui::label("ollama:"), ui::paint(&p.ollama, ui::CREAM)),
     ];
     if !p.note.is_empty() {
-        lines.push(format!("{} {}", ui::bold("setup:", ui::RUBY), ui::dim(&p.note)));
+        lines.push(format!("{} {}", ui::bold("setup:", ui::CORAL), ui::dim(&p.note)));
     }
     lines.join("\n")
 }
@@ -2028,10 +2028,15 @@ mod tests {
         let p: Vec<String> = rows.iter().map(|r| ui::plain(r)).collect();
         assert_eq!(
             p[..4],
-            ["✓ Read src/a.rs", "✓ Edited src/a.rs +1 −1", "  - let x = 1;", "  + let x = 2;"]
+            [
+                "✓ Read src/a.rs".to_string(),
+                format!("╭─ ✓ Edited src/a.rs +1 −1 {}", "─".repeat(53)),
+                "│ - let x = 1;".into(),
+                "│ + let x = 2;".into(),
+            ]
         );
-        assert!(p[4].contains("✗ Failed src/a.rs") && p[5].contains("old_string not found"), "{p:?}");
-        assert_eq!(p.len(), 6, "a failed patch shows no diff");
+        assert!(p[5].starts_with("╭─ ✗ Failed src/a.rs ─") && p[6] == "╰─ old_string not found", "{p:?}");
+        assert_eq!(p.len(), 7, "a failed patch shows no diff");
     }
 
     fn think(t: &str) -> DaemonEvent {
@@ -2151,7 +2156,15 @@ mod tests {
         assert!(p[3].contains("✓ Read") && p[3].contains("src/b.rs"), "{}", p[3]);
         // Failure rows are red, success rows are not.
         assert!(rows[1].contains("\x1b[") && rows[2].contains("\x1b["), "failure rows must be painted");
-        assert!(!rows[0].contains("\x1b[38;2;237;135;150m"), "success row must not be red");
+        assert!(!rows[0].contains("\x1b[38;2;242;97;87m"), "success row must not be coral");
+    }
+
+    #[test]
+    fn guard_rejections_read_as_blocked() {
+        let out = "[kennari guard] BLOCKED: `ls` already ran 2 times";
+        let rows = drive_tool_events(&[ev_start("1", "run_shell", r#"{"command":"ls"}"#), ev_fin("1", false, out)], 80);
+        let p: Vec<String> = rows.iter().map(|r| ui::plain(r)).collect();
+        assert!(p[0].starts_with("╭─ ✗ Blocked ls ─") && p[1] == format!("╰─ {out}"), "{p:?}");
     }
 
     #[test]

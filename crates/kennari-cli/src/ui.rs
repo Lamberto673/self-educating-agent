@@ -1,6 +1,5 @@
-//! Kennari terminal rendering: Forge-Fire & Apricot palette, a gradient block-letter `KENNARI`
-//! banner, the verbatim ASCII scorpion crest, the 2-column home screen, boxed callouts, the status
-//! bar and the composer/popup primitives.
+//! Kennari terminal rendering: the plum → banana palette, the half-block scorpion, the home card,
+//! framed callouts and panels, the status bar and the composer/popup primitives.
 //!
 //! Everything renders inline with raw truecolor ANSI (no alternate screen) so terminal scrollback
 //! and native mouse selection keep working. Colors switch off for non-TTY output and when
@@ -18,22 +17,20 @@ pub fn vis_width(s: &str) -> usize {
     UnicodeWidthStr::width(strip_ansi_codes(s).as_ref())
 }
 
-/// The five-color palette (#A41623 → #F85E00 → #FFB563 → #FFD29D, plus olive metadata).
-pub const RUBY: Rgb = (237, 135, 150);
-pub const BLAZE: Rgb = (255, 138, 61);
-pub const SANDY: Rgb = (240, 226, 210);
+/// Wine Plum: inactive borders and panel accents. Too dark for text on a dark terminal.
+pub const PLUM: Rgb = (88, 38, 48);
+/// Dusty Mauve: default borders, secondary headers, the scorpion's body.
+pub const MAUVE: Rgb = (165, 70, 87);
+/// Sandy Brown: active borders, highlights, telemetry labels.
+pub const SANDY: Rgb = (241, 166, 106);
+/// Vibrant Coral: errors, guard rejections, alert accents, the scorpion's tail.
+pub const CORAL: Rgb = (242, 97, 87);
+/// Banana Cream: focused badges, high-contrast callouts, the stinger. Never a large fill.
+pub const BANANA: Rgb = (247, 238, 127);
+/// Neutral body text.
 pub const CREAM: Rgb = (240, 226, 210);
-pub const OLIVE: Rgb = (176, 168, 156);
-pub const GREEN: Rgb = (166, 218, 149);
-pub const RED: Rgb = (237, 135, 150);
-pub const YELLOW: Rgb = (238, 212, 159);
-pub const AMBER: Rgb = YELLOW;
-pub const CYAN: Rgb = CREAM;
-pub const SLATE: Rgb = (176, 168, 156);
-pub const MUTED: Rgb = SLATE;
-pub const BORDER: Rgb = (110, 115, 141);
-/// Banner / divider gradient: ruby → blaze → sandy → cream.
-pub const FIRE: [Rgb; 4] = [RUBY, BLAZE, SANDY, CREAM];
+/// Neutral secondary text.
+pub const MUTED: Rgb = (176, 168, 156);
 
 static COLOR: AtomicBool = AtomicBool::new(true);
 
@@ -73,31 +70,12 @@ pub fn italic(s: &str, c: Rgb) -> String {
     sty(s, c, false, true)
 }
 pub fn dim(s: &str) -> String {
-    paint(s, OLIVE)
+    paint(s, MUTED)
 }
 
-pub fn lerp(a: Rgb, b: Rgb, t: f64) -> Rgb {
-    let t = t.clamp(0.0, 1.0);
-    let f = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).round() as u8;
-    (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
-}
-
-pub fn gradient_at(stops: &[Rgb], t: f64) -> Rgb {
-    match stops.len() {
-        0 => CREAM,
-        1 => stops[0],
-        n => {
-            let t = t.clamp(0.0, 1.0) * (n - 1) as f64;
-            let i = (t.floor() as usize).min(n - 2);
-            lerp(stops[i], stops[i + 1], t - i as f64)
-        }
-    }
-}
-
-fn rule_run(ch: &str, start: usize, n: usize, w: usize, stops: &[Rgb]) -> String {
-    (0..n)
-        .map(|i| paint(ch, gradient_at(stops, (start + i) as f64 / (w.max(2) - 1) as f64)))
-        .collect()
+/// A telemetry label (`ctx`, `vision:`, `Input tokens`).
+pub fn label(s: &str) -> String {
+    paint(s, SANDY)
 }
 
 pub fn mode_name(mode: Mode) -> &'static str {
@@ -180,11 +158,7 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 // -------------------------------------------------------------------------------------------
-// Brand crest: block-letter banner + the verbatim ASCII scorpion
-// -------------------------------------------------------------------------------------------
-
-// -------------------------------------------------------------------------------------------
-// Home screen: balanced 2-column layout (title + scorpion | session info + commands)
+// Home screen: scorpion | session info
 // -------------------------------------------------------------------------------------------
 
 /// `~`-relative path for display.
@@ -219,51 +193,90 @@ fn pad_to(s: &str, w: usize) -> String {
     format!("{}{}", s, " ".repeat(w.saturating_sub(vis)))
 }
 
-/// The home screen rendered **once** at startup, enclosed in one rounded accent box
-/// (`╭─ … ─╮ │ … │ ╰─…─╯`). Every row is exactly `box_w` display columns wide (measured with
-/// `unicode-width`, ANSI stripped) and never wider than `w`.
-///
-/// The box is `min(w − 4, 96)` wide and centered; its content (inner width = box − 4) is:
-/// - `w < 76`: a single column (title, info, one-line command list) — the crest is hidden.
-/// - inner ≥ crest + info (box ≥ 90 cols): left = `KENNARI` title above the scorpion, right = session
-///   info beside the scorpion.
-/// - otherwise: title | info side by side, the scorpion centered below (when `rows` allows).
-const SMALL_SCORPION: [&str; 6] = [
-    "⢶⣇⠀⠀⡀⠀⢀⠀⠀⣸⡶", "⢀⡙⠓⠒⡏⣿⣿⠒⠚⢋⡀", "⠀⢉⣭⣥⢸⣿⡇⣬⣭⡉⠀",
-    "⠀⠈⠠⠶⠂⣿⠐⠶⠄⠁⠀", "⠀⠀⠀⠀⢠⠏⢀⠀⠀⠀⠀", "⠀⠀⠀⠀⠳⣤⠞⠁⠀⠀⠀",
+/// The scorpion, side on: open pincer left, tail arched over the back. One character is one
+/// square pixel (`B` body, `T` tail, `S` stinger); two rows share a terminal row as half blocks.
+const SCORPION: [&str; 12] = [
+    "............TTTTT...",
+    "..........TTT..TTT..",
+    ".........SS......TT.",
+    ".........S........TT",
+    "BB..BB............TT",
+    "B....BB..........TT.",
+    "BB...BB.BBBBBBB.TTT.",
+    ".BBBBB.BBBBBBBBBTT..",
+    "...BBBBBBBBBBBBBB...",
+    ".....BBBBBBBBBBB....",
+    "....B..B..B..B..B...",
+    "...B..B...B...B..B..",
 ];
-const BIG_SCORPION: [&str; 14] = [
-    "⢀⣤⠆⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠰⣤⡀", "⠻⣷⣄⠀⠀⠀⢠⡀⠀⢀⡄⠀⠀⠀⣠⣾⠟", "⠀⠙⣿⣇⣀⣀⣨⣴⣶⣦⣅⣀⣀⣼⣿⠋⠀",
-    "⢀⠀⠈⠛⠛⠋⢫⢸⣿⣿⣿⠙⠛⠛⠁⠀⡀", "⠈⢳⣤⣤⣤⡄⢹⣸⣿⣿⡟⢠⣤⣤⣤⡞⠁", "⠀⠀⠉⠉⠉⠀⠀⣹⣿⣏⠀⠀⠉⠉⠉⠀⠀",
-    "⠀⠀⢠⡾⠿⠿⠷⠿⣿⠿⠾⠿⠿⢷⡄⠀⠀", "⠀⠀⠋⠀⠀⣠⣄⢰⣶⡆⣠⣄⠀⠀⠙⠀⠀", "⠀⠀⠀⠀⢸⠟⠁⠠⣶⠄⠈⠻⡇⠀⠀⠀⠀",
-    "⠀⠀⠀⠀⠈⠀⠀⠰⣶⠆⠀⠀⠁⠀⠀⠀⠀", "⠀⠀⠀⠀⠀⠀⠀⣴⠂⠀⠀⠀⠀⠀⠀⠀⠀", "⠀⠀⠀⠀⠀⠀⣰⠏⠀⠐⣦⠀⠀⠀⠀⠀⠀",
-    "⠀⠀⠀⠀⠀⠀⠹⣦⠀⣠⡞⠁⠀⠀⠀⠀⠀", "⠀⠀⠀⠀⠀⠀⠀⠈⢿⠟⠀⠀⠀⠀⠀⠀⠀",
-];
+const SCORPION_W: usize = 20;
 
-pub fn splash() -> Vec<String> {
-    BIG_SCORPION.iter().map(|line| paint(line, BLAZE)).collect()
+/// The scorpion at `scale` cells per pixel: `20·scale` columns by `6·scale` rows.
+fn scorpion(scale: usize) -> Vec<String> {
+    let color = |x: usize, y: usize| match SCORPION[y / scale].as_bytes()[x / scale] {
+        b'B' => Some(MAUVE),
+        b'T' => Some(CORAL),
+        b'S' => Some(BANANA),
+        _ => None,
+    };
+    (0..SCORPION.len() * scale / 2)
+        .map(|row| {
+            (0..SCORPION_W * scale)
+                .map(|x| match (color(x, row * 2), color(x, row * 2 + 1)) {
+                    (None, None) => " ".to_string(),
+                    (Some(c), None) => paint("▀", c),
+                    (None, Some(c)) => paint("▄", c),
+                    (Some(a), Some(b)) if a == b || !color_enabled() => paint("█", a),
+                    // Two colors in one cell: the lower pixel is the background.
+                    (Some(a), Some(b)) => format!("\x1b[48;2;{};{};{}m{}", b.0, b.1, b.2, paint("▀", a)),
+                })
+                .collect()
+        })
+        .collect()
 }
 
+/// `--splash`: the large scorpion, or the small one, or nothing, whatever fits `w` columns.
+pub fn splash(w: usize) -> Vec<String> {
+    match w / SCORPION_W {
+        0 => Vec::new(),
+        1 => scorpion(1),
+        _ => scorpion(2),
+    }
+}
+
+/// The home screen, rendered **once** at startup: a card at most 96 columns wide with the
+/// scorpion beside the session facts. Below 60 columns the scorpion is dropped.
 pub fn home_screen(info: &HomeInfo, w: usize, _rows: usize) -> Vec<String> {
     let width = w.clamp(12, 96);
-    let title = "◈ kennari";
-    let mut result = vec![format!("{}{}{}", paint("╭─ ", BORDER), bold(title, BLAZE), paint(&format!(" {}╮", "─".repeat(width - vis_width(title) - 5)), BORDER))];
     let vision = if info.eyes.starts_with("off") || info.eyes.is_empty() { "off" } else { "on" };
+    let mark = if w >= 60 { scorpion(1) } else { Vec::new() };
+    let room = width - 4 - if mark.is_empty() { 0 } else { SCORPION_W + 3 };
     let details = [
-        paint(info.model, CREAM),
-        paint(mode_name(info.mode), if info.mode == Mode::Autopilot { YELLOW } else { CREAM }),
-        dim(&format!("{} · {}", home_relative(info.cwd), info.branch)),
-        dim(&format!("{} skills · vision {}", info.skills, vision)),
+        paint(&clamp_str(info.model, room), CREAM),
+        mode_badge(info.mode),
+        dim(&clamp_str(&format!("{} · {}", home_relative(info.cwd), info.branch), room)),
+        dim(&clamp_str(&format!("{} skills · vision {}", info.skills, vision), room)),
         String::new(),
         dim("/ for commands"),
     ];
     let _ = (info.plugins, info.mcp_tools);
-    for (i, detail) in details.iter().enumerate() {
-        let content = if w >= 60 { format!("{}   {}", paint(SMALL_SCORPION[i], BLAZE), detail) } else { detail.clone() };
-        result.push(format!("{} {} {}", paint("│", BORDER), pad_to(&content, width - 4), paint("│", BORDER)));
+    let body: Vec<String> = details
+        .into_iter()
+        .enumerate()
+        .map(|(i, detail)| match mark.get(i) {
+            Some(m) => format!("{}   {}", m, detail),
+            None => detail,
+        })
+        .collect();
+    boxed("◈ kennari", &body, width, Frame::Default)
+}
+
+/// The mode name; Autopilot is badged because it acts without asking.
+pub fn mode_badge(mode: Mode) -> String {
+    match mode {
+        Mode::Autopilot => bold(mode_name(mode), BANANA),
+        _ => paint(mode_name(mode), CREAM),
     }
-    result.push(paint(&format!("╰{}╯", "─".repeat(width - 2)), BORDER));
-    result
 }
 
 // -------------------------------------------------------------------------------------------
@@ -275,16 +288,16 @@ pub fn user_bubble(text: &str, w: usize) -> Vec<String> {
     let margin = " ".repeat(w.saturating_sub(width));
     let safe: String = text.chars().map(|c| if c == '\n' { c } else { display_char(c) }).collect();
     let body: Vec<String> = wrap(&safe, width.saturating_sub(4)).iter().map(|line| paint(line, CREAM)).collect();
-    boxed("YOU", &body, width, BORDER).into_iter().map(|row| format!("{}{}", margin, row)).collect()
+    boxed("YOU", &body, width, Frame::Idle).into_iter().map(|row| format!("{}{}", margin, row)).collect()
 }
 
 /// Full left-accented `│` thinking block (shown when `/think` is on).
 pub fn reasoning_block(text: &str, w: usize) -> Vec<String> {
-    let bar = paint("│", SLATE);
+    let bar = paint("│", MAUVE);
     let body_w = w.saturating_sub(3);
     let mut rows = Vec::new();
     for line in wrap(text.trim_end(), body_w) {
-        rows.push(clamp_line(&format!("{} {}", bar, paint(&line, SLATE)), w));
+        rows.push(clamp_line(&format!("{} {}", bar, paint(&line, MUTED)), w));
     }
     rows
 }
@@ -297,7 +310,7 @@ pub fn thinking_lines(text: &str, w: usize) -> usize {
 /// Rolling live window: the last `max_rows` wrapped thinking lines (one row spent on an
 /// `… N earlier lines` marker when older lines scrolled out).
 pub fn thinking_tail(text: &str, w: usize, max_rows: usize) -> Vec<String> {
-    let bar = paint("│", SLATE);
+    let bar = paint("│", MAUVE);
     let lines = wrap(text.trim_end(), w.saturating_sub(3));
     let max_rows = max_rows.max(2);
     let (hidden, shown) = if lines.len() > max_rows {
@@ -311,7 +324,7 @@ pub fn thinking_tail(text: &str, w: usize, max_rows: usize) -> Vec<String> {
         rows.push(clamp_line(&format!("{} {}", bar, dim(&format!("… {} earlier lines", hidden))), w));
     }
     for l in shown {
-        rows.push(clamp_line(&format!("{} {}", bar, paint(l, SLATE)), w));
+        rows.push(clamp_line(&format!("{} {}", bar, paint(l, MUTED)), w));
     }
     rows
 }
@@ -319,7 +332,7 @@ pub fn thinking_tail(text: &str, w: usize, max_rows: usize) -> Vec<String> {
 /// One-line collapsed thinking marker left in the stream once a step finishes.
 pub fn thinking_collapsed(lines: usize, w: usize) -> String {
     clamp_line(
-        &format!("{} {}", paint("▸", SLATE), paint(&format!("thinking · {} line{}", lines, if lines == 1 { "" } else { "s" }), SLATE)),
+        &format!("{} {}", paint("▸", MAUVE), paint(&format!("thinking · {} line{}", lines, if lines == 1 { "" } else { "s" }), MUTED)),
         w,
     )
 }
@@ -379,7 +392,7 @@ pub fn answer_block(text: &str, w: usize) -> Vec<String> {
             continue;
         }
         if in_code {
-            rows.push(clamp_line(&format!("  {}", paint(raw, SANDY)), w));
+            rows.push(clamp_line(&format!("  {}", paint(raw, CREAM)), w));
             continue;
         }
         if t.is_empty() {
@@ -396,7 +409,7 @@ pub fn answer_block(text: &str, w: usize) -> Vec<String> {
         let bullet = ["- ", "* ", "+ "].iter().find_map(|m| t.strip_prefix(*m));
         if let Some(rest) = bullet {
             for (i, l) in wrap(rest, w.saturating_sub(2)).iter().enumerate() {
-                let lead = if i == 0 { format!("{} ", paint("•", BLAZE)) } else { "  ".to_string() };
+                let lead = if i == 0 { format!("{} ", paint("•", SANDY)) } else { "  ".to_string() };
                 rows.push(clamp_line(&format!("{}{}", lead, style_inline(l)), w));
             }
             continue;
@@ -413,7 +426,7 @@ pub fn skill_line(name: &str, source: &str, w: usize) -> String {
     clamp_line(
         &format!(
             "{} {} {}",
-            paint("◈", BLAZE),
+            paint("◈", SANDY),
             bold(&format!("SKILL · {}", name), SANDY),
             dim(&format!("({})", source))
         ),
@@ -426,7 +439,7 @@ pub fn fallback_line(from: &str, to: &str, reason: &str, w: usize) -> String {
     clamp_line(
         &format!(
             "{} {} {}",
-            paint("↻", BLAZE),
+            paint("↻", CORAL),
             bold(&format!("fallback → {}", to), SANDY),
             dim(&format!("(from {} · {})", from, reason))
         ),
@@ -483,15 +496,16 @@ fn line_diff<'a>(old: &'a str, new: &'a str) -> Vec<(char, &'a str)> {
 /// Most diff rows shown for one edit.
 const DIFF_MAX_ROWS: usize = 12;
 
-/// A finished `patch_file`: `✓ Edited <path> +A −R`, then the changed lines (`+` green, `-` red)
-/// with one dim line of context around each change, capped at `DIFF_MAX_ROWS`.
+/// A finished `patch_file` as an open panel: `╭─ ✓ Edited <path> +A −R ───`, then the changed
+/// lines with one dim line of context around each change, capped at `DIFF_MAX_ROWS`.
 pub fn patch_rows(path: &str, old: &str, new: &str, w: usize) -> Vec<String> {
+    let w = box_width(w);
     let diff = line_diff(old, new);
     let count = |sign: char| diff.iter().filter(|(s, _)| *s == sign).count();
-    let stat = format!("{} {}", paint(&format!("+{}", count('+')), GREEN), paint(&format!("−{}", count('-')), RED));
-    let lead = format!("{} {} ", paint("✓", GREEN), bold("Edited", CREAM));
-    let room = w.saturating_sub(vis_width(&lead) + vis_width(&stat) + 1).max(4);
-    let mut rows = vec![clamp_line(&format!("{}{} {}", lead, paint(&clamp_str(path, room), CREAM), stat), w)];
+    let stat = format!("{} {}", bold(&format!("+{}", count('+')), BANANA), bold(&format!("−{}", count('-')), CORAL));
+    let lead = format!("{} {} ", paint("✓", SANDY), bold("Edited", CREAM));
+    let room = w.saturating_sub(vis_width(&lead) + vis_width(&stat) + 6).max(4);
+    let header = format!("{}{} {}", lead, paint(&clamp_str(path, room), CREAM), stat);
 
     let changed = |i: usize| diff.get(i).is_some_and(|(s, _)| *s != ' ');
     let shown: Vec<usize> = (0..diff.len())
@@ -500,23 +514,27 @@ pub fn patch_rows(path: &str, old: &str, new: &str, w: usize) -> Vec<String> {
             changed(i) || (context && !diff[i].1.trim().is_empty())
         })
         .collect();
+    if shown.is_empty() {
+        return vec![clamp_line(&header, w)];
+    }
+    let mut rows = vec![open_top(&header, w, Frame::Default)];
     // Never replace a single leftover row by a "1 more" marker of the same height.
     let limit = if shown.len() > DIFF_MAX_ROWS { DIFF_MAX_ROWS - 1 } else { shown.len() };
     for &i in &shown[..limit] {
         let (sign, line) = diff[i];
         // Tabs become spaces; other control characters must not reach the terminal raw.
         let text: String = line.replace('\t', "    ").chars().map(display_char).collect();
-        let text = clamp_str(&format!("{} {}", sign, text), w.saturating_sub(2).max(1));
-        let color = match sign {
-            '+' => GREEN,
-            '-' => RED,
-            _ => OLIVE,
+        let text = clamp_str(&text, w.saturating_sub(4).max(1));
+        let (mark, color) = match sign {
+            '+' => (bold("+", BANANA), CREAM),
+            '-' => (bold("-", CORAL), CORAL),
+            _ => (" ".to_string(), MUTED),
         };
-        rows.push(clamp_line(&format!("  {}", paint(&text, color)), w));
+        rows.push(open_row(&format!("{} {}", mark, paint(&text, color)), w, Frame::Default));
     }
-    if limit < shown.len() {
-        rows.push(clamp_line(&format!("  {}", dim(&format!("… {} more lines", shown.len() - limit))), w));
-    }
+    let hidden = shown.len() - limit;
+    let note = if hidden > 0 { dim(&format!("… {} more lines", hidden)) } else { String::new() };
+    rows.push(open_bottom(&note, w, Frame::Default));
     rows
 }
 
@@ -527,16 +545,16 @@ fn risk_bar(score: u8) -> String {
     let color = if score < 34 {
         SANDY
     } else if score < 67 {
-        BLAZE
+        BANANA
     } else {
-        RUBY
+        CORAL
     };
     format!(
         "{}{}{}{} {}",
-        paint("[", OLIVE),
+        paint("[", MUTED),
         paint(&"■".repeat(filled), color),
-        paint(&"□".repeat(10 - filled), OLIVE),
-        paint("]", OLIVE),
+        paint(&"□".repeat(10 - filled), PLUM),
+        paint("]", MUTED),
         bold(&format!("{}/100", score), color)
     )
 }
@@ -551,25 +569,77 @@ pub fn box_width(w: usize) -> usize {
     w.clamp(12, 100)
 }
 
+/// The state a card or panel border expresses. Every frame uses the same rounded glyphs; only
+/// the colors differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    /// Past or inactive content.
+    Idle,
+    /// Ordinary panels.
+    Default,
+    /// The running turn and live guidance.
+    Active,
+    /// Needs a decision from the user.
+    Alert,
+    /// Failures and rejections.
+    Error,
+}
+
+impl Frame {
+    /// `(border, title)` colors.
+    pub fn colors(self) -> (Rgb, Rgb) {
+        match self {
+            Frame::Idle => (PLUM, MAUVE),
+            Frame::Default => (MAUVE, SANDY),
+            Frame::Active => (SANDY, SANDY),
+            Frame::Alert => (BANANA, BANANA),
+            Frame::Error => (CORAL, CORAL),
+        }
+    }
+}
+
 /// A Unicode box `╭─ TITLE ───╮ │ body │ ╰───╯` exactly `w` columns wide. `body` rows are styled
 /// strings; each is clamped/padded to the inner width (`w - 4`).
-pub fn boxed(title: &str, body: &[String], w: usize, color: Rgb) -> Vec<String> {
+pub fn boxed(title: &str, body: &[String], w: usize, frame: Frame) -> Vec<String> {
     let w = w.max(12);
-    let inner = w - 4;
+    let (border, title_color) = frame.colors();
     let title = clamp_str(title, w.saturating_sub(6));
     let fill = w.saturating_sub(vis_width(&title) + 5);
     let mut rows = vec![format!(
-        "{}{}{}{}",
-        paint("╭─ ", color),
-        bold(&title, color),
-        paint(" ", color),
-        paint(&format!("{}╮", "─".repeat(fill)), color),
+        "{}{}{}",
+        paint("╭─ ", border),
+        bold(&title, title_color),
+        paint(&format!(" {}╮", "─".repeat(fill)), border),
     )];
     for line in body {
-        rows.push(format!("{} {} {}", paint("│", color), pad_to(line, inner), paint("│", color)));
+        rows.push(format!("{} {} {}", paint("│", border), pad_to(line, w - 4), paint("│", border)));
     }
-    rows.push(paint(&format!("╰{}╯", "─".repeat(w - 2)), color));
+    rows.push(paint(&format!("╰{}╯", "─".repeat(w - 2)), border));
     rows
+}
+
+/// Top of an open panel, `╭─ title ─────`, exactly `w` columns. Open panels have no right edge,
+/// so their text can be selected cleanly. `title` is already styled.
+pub fn open_top(title: &str, w: usize, frame: Frame) -> String {
+    let border = frame.colors().0;
+    let title = clamp_line(title, w.saturating_sub(4));
+    let fill = w.saturating_sub(vis_width(&title) + 4);
+    clamp_line(&format!("{}{}{}", paint("╭─ ", border), title, paint(&format!(" {}", "─".repeat(fill)), border)), w)
+}
+
+/// One body row of an open panel.
+pub fn open_row(content: &str, w: usize, frame: Frame) -> String {
+    clamp_line(&format!("{} {}", paint("│", frame.colors().0), content), w)
+}
+
+/// Bottom of an open panel: `╰──────`, or `╰─ note` when there is a (styled) closing note.
+pub fn open_bottom(note: &str, w: usize, frame: Frame) -> String {
+    let border = frame.colors().0;
+    if note.is_empty() {
+        paint(&format!("╰{}", "─".repeat(w.saturating_sub(1))), border)
+    } else {
+        clamp_line(&format!("{}{}", paint("╰─ ", border), note), w)
+    }
 }
 
 /// Wrap plain `text` to the inner width of a box `w` wide, painting each row.
@@ -590,38 +660,38 @@ fn steps_label(steps: u8) -> String {
     format!("{} step{}", steps, if steps == 1 { "" } else { "s" })
 }
 
-/// Cyan Mentor guidance box: key explanations and trade-offs pop out of the stream.
+/// Mentor guidance box: key explanations and trade-offs pop out of the stream.
 pub fn mentor_box(text: &str, w: usize) -> Vec<String> {
     let w = box_width(w);
     let body: Vec<String> = answer_block(text, w.saturating_sub(4));
-    boxed("◈ MENTOR · ARCHITECTURE & RISK", &body, w, CYAN)
+    boxed("◈ MENTOR · ARCHITECTURE & RISK", &body, w, Frame::Active)
 }
 
-/// Think-Twice prompt: amber (red at 85+) box with the action, impact and decision keys.
+/// Think-Twice prompt: alert (error at 85+) box with the action, impact and decision keys.
 pub fn think_twice_card(report: &RiskReport, w: usize) -> Vec<String> {
     let w = box_width(w);
-    let color = if report.score >= 85 { RED } else { AMBER };
+    let frame = if report.score >= 85 { Frame::Error } else { Frame::Alert };
     let mut body = vec![
         format!("{} {}", dim("risk  "), risk_bar(report.score)),
         format!("{} {}", dim("action"), paint(&clamp_str(&report.target, w.saturating_sub(13)), CREAM)),
     ];
     body.extend(wrapped_body(&report.reason, w, CREAM));
     for l in wrap(&report.impact, w.saturating_sub(4)) {
-        body.push(italic(&l, SLATE));
+        body.push(italic(&l, MUTED));
     }
     body.push(String::new());
     body.push(format!(
         "{} {} {} {} {}",
-        bold("[y]", color),
+        bold("[y]", BANANA),
         dim("allow once ·"),
-        bold("[a]", color),
+        bold("[a]", BANANA),
         dim("allow session ·"),
-        format!("{} {}", bold("[n]", color), dim("abort")),
+        format!("{} {}", bold("[n]", BANANA), dim("abort")),
     ));
-    boxed(&format!("⚠ THINK TWICE · risk {}/100", report.score), &body, w, color)
+    boxed(&format!("⚠ THINK TWICE · risk {}/100", report.score), &body, w, frame)
 }
 
-/// Green end-of-turn card: outcome, modified files and any served URLs.
+/// End-of-turn card: outcome, modified files and any served URLs.
 pub fn task_complete_box(steps: u8, duration_ms: u64, files: &[String], urls: &[String], outcome: &str, w: usize) -> Vec<String> {
     let w = box_width(w);
     let mut body: Vec<String> = Vec::new();
@@ -635,37 +705,37 @@ pub fn task_complete_box(steps: u8, duration_ms: u64, files: &[String], urls: &[
         body.push(dim("no files changed"));
     } else {
         for f in files.iter().take(6) {
-            body.push(format!("{} {}", paint("▸", GREEN), paint(&clamp_str(f, w.saturating_sub(8)), CREAM)));
+            body.push(format!("{} {}", paint("▸", SANDY), paint(&clamp_str(f, w.saturating_sub(8)), CREAM)));
         }
         if files.len() > 6 {
             body.push(dim(&format!("… and {} more", files.len() - 6)));
         }
     }
     for u in urls.iter().take(3) {
-        body.push(format!("{} {}", paint("⇗", GREEN), paint(&clamp_str(u, w.saturating_sub(8)), SANDY)));
+        body.push(format!("{} {}", paint("⇗", SANDY), paint(&clamp_str(u, w.saturating_sub(8)), SANDY)));
     }
     boxed(
         &format!("✓ TASK COMPLETE · {} · {}", steps_label(steps), fmt_dur(duration_ms)),
         &body,
         w,
-        GREEN,
+        Frame::Default,
     )
 }
 
-/// Red failure card with the exact error and a next-step hint.
+/// Failure card with the exact error and a next-step hint.
 pub fn task_failed_box(error: &str, hint: &str, w: usize) -> Vec<String> {
     let w = box_width(w);
-    let mut body = wrapped_body(error.trim(), w, RED);
+    let mut body = wrapped_body(error.trim(), w, CORAL);
     if !hint.is_empty() {
         body.push(String::new());
         for l in wrap(hint, w.saturating_sub(6)) {
             body.push(format!("{} {}", paint("→", SANDY), dim(&l)));
         }
     }
-    boxed("✕ TASK FAILED", &body, w, RED)
+    boxed("✕ TASK FAILED", &body, w, Frame::Error)
 }
 
-/// Yellow cancel card. `forced` is the CLI's 2-second safety reset (daemon never acknowledged).
+/// Cancel card. `forced` is the CLI's 2-second safety reset (daemon never acknowledged).
 pub fn turn_cancelled_box(steps: u8, duration_ms: u64, forced: bool, w: usize) -> Vec<String> {
     let w = box_width(w);
     let (title, note) = if forced {
@@ -679,7 +749,7 @@ pub fn turn_cancelled_box(steps: u8, duration_ms: u64, forced: bool, w: usize) -
             "Stopped. The session is still alive — send a new prompt.",
         )
     };
-    boxed(&title, &wrapped_body(note, w, CREAM), w, YELLOW)
+    boxed(&title, &wrapped_body(note, w, CREAM), w, if forced { Frame::Error } else { Frame::Idle })
 }
 
 /// Cumulative token accounting behind `/usage`.
@@ -717,7 +787,7 @@ fn thousands(n: u64) -> String {
 /// Compact Hermes-style usage summary box.
 pub fn usage_box(u: &UsageStats, session_ms: u64, w: usize) -> Vec<String> {
     let w = box_width(w);
-    let row = |k: &str, v: String| format!("{} {}", dim(&format!("{:<17}", k)), paint(&v, CREAM));
+    let row = |k: &str, v: String| format!("{} {}", label(&format!("{:<17}", k)), paint(&v, CREAM));
     let pct = pct_of(u.used, u.max);
     let body = vec![
         row("Input tokens", thousands(u.prompt)),
@@ -726,7 +796,7 @@ pub fn usage_box(u: &UsageStats, session_ms: u64, w: usize) -> Vec<String> {
         row("API calls", u.calls.to_string()),
         format!(
             "{} {} {} {}",
-            dim(&format!("{:<17}", "Context")),
+            label(&format!("{:<17}", "Context")),
             ctx_bar(pct, 12),
             paint(&format!("{}%", pct), CREAM),
             dim(&format!("{}/{}", fmt_tokens(u.used), fmt_tokens(u.max))),
@@ -734,7 +804,7 @@ pub fn usage_box(u: &UsageStats, session_ms: u64, w: usize) -> Vec<String> {
         row("Avg speed", u.avg_tps().map(|t| format!("{:.0} tok/s", t)).unwrap_or_else(|| "—".into())),
         row("Session time", fmt_dur(session_ms)),
     ];
-    boxed("◈ USAGE", &body, w, BLAZE)
+    boxed("◈ USAGE", &body, w, Frame::Default)
 }
 
 /// `/plugins`: one row per plugin with live status, inside a box.
@@ -750,12 +820,12 @@ pub fn plugins_box(plugins: &[PluginInfo], w: usize) -> Vec<String> {
     for p in plugins {
         let (mark, state) = match p.status.as_str() {
             "connected" => (
-                paint("●", GREEN),
-                paint(&format!("connected · {} tool{}", p.tools, if p.tools == 1 { "" } else { "s" }), GREEN),
+                paint("●", SANDY),
+                paint(&format!("connected · {} tool{}", p.tools, if p.tools == 1 { "" } else { "s" }), SANDY),
             ),
-            "connecting" => (paint("◌", AMBER), paint("connecting…", AMBER)),
+            "connecting" => (paint("◌", BANANA), paint("connecting…", BANANA)),
             "active" => (paint("●", SANDY), paint("configured", SANDY)),
-            "error" => (bold("✖", RED), paint("error", RED)),
+            "error" => (bold("✖", CORAL), paint("error", CORAL)),
             _ => (dim("○"), dim("disabled")),
         };
         let name_room = inner.saturating_sub(2 + vis_width(&state) + 2);
@@ -768,7 +838,7 @@ pub fn plugins_box(plugins: &[PluginInfo], w: usize) -> Vec<String> {
         let sub = if p.status == "error" && !p.detail.is_empty() { &p.detail } else { &p.command };
         body.push(format!("  {}", dim(&clamp_str(sub, inner.saturating_sub(2)))));
     }
-    boxed("◈ PLUGINS · MCP", &body, w, BLAZE)
+    boxed("◈ PLUGINS · MCP", &body, w, Frame::Default)
 }
 
 /// First line of `desc`, at most `max` display columns, with `...` when cut.
@@ -804,7 +874,7 @@ pub fn skills_box(skills: &[SkillInfo], w: usize) -> Vec<String> {
         ));
     }
     body.push(dim("/skill <name> pin · /skill <name> --info · /skills on|off <name>"));
-    boxed(&format!("◈ SKILLS · {}", skills.len()), &body, w, BLAZE)
+    boxed(&format!("◈ SKILLS · {}", skills.len()), &body, w, Frame::Default)
 }
 
 /// `/skill <name> --info`: the full description, wrapped.
@@ -812,21 +882,21 @@ pub fn skill_info_box(s: &SkillInfo, w: usize) -> Vec<String> {
     let w = box_width(w);
     let mut body = vec![format!(
         "{} {}  {} {}",
-        dim("source"),
-        paint(&s.source, SANDY),
-        dim("enabled"),
-        paint(if s.enabled { "yes" } else { "no" }, SANDY)
+        label("source"),
+        paint(&s.source, CREAM),
+        label("enabled"),
+        paint(if s.enabled { "yes" } else { "no" }, CREAM)
     )];
     body.push(String::new());
     let desc = if s.description.is_empty() { "(no description)" } else { s.description.as_str() };
     body.extend(wrapped_body(desc, w, CREAM));
-    boxed(&format!("◈ SKILL · {}", s.name), &body, w, BLAZE)
+    boxed(&format!("◈ SKILL · {}", s.name), &body, w, Frame::Default)
 }
 
 /// A generic titled box for short slash-command output.
 pub fn info_box(title: &str, lines: &[String], w: usize) -> Vec<String> {
     let w = box_width(w);
-    boxed(title, lines, w, BLAZE)
+    boxed(title, lines, w, Frame::Default)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -839,6 +909,16 @@ pub enum RunState {
     Ready,
     Working,
     Cancelling,
+}
+
+impl RunState {
+    pub fn frame(self) -> Frame {
+        match self {
+            RunState::Ready => Frame::Default,
+            RunState::Working => Frame::Active,
+            RunState::Cancelling => Frame::Error,
+        }
+    }
 }
 
 /// Everything the status bar shows.
@@ -866,13 +946,13 @@ fn pct_of(used: u64, max: u64) -> u64 {
 /// `[██░░░░░░]` with `cells` cells; any usage lights at least one.
 fn ctx_bar(pct: u64, cells: usize) -> String {
     let filled = ((pct as usize * cells + 99) / 100).min(cells);
-    let color = if pct >= 85 { RED } else if pct >= 60 { AMBER } else { SANDY };
+    let color = if pct >= 85 { CORAL } else if pct >= 60 { BANANA } else { SANDY };
     format!(
         "{}{}{}{}",
-        paint("[", OLIVE),
+        paint("[", MUTED),
         paint(&"█".repeat(filled), color),
-        paint(&"░".repeat(cells - filled), OLIVE),
-        paint("]", OLIVE)
+        paint(&"░".repeat(cells - filled), PLUM),
+        paint("]", MUTED)
     )
 }
 
@@ -905,13 +985,13 @@ pub fn status_bar(s: &StatusInfo, w: usize) -> String {
     let short_model = s.model.rsplit('/').next().unwrap_or(s.model);
     let pct = pct_of(s.used, s.max);
     let ctx_short = format!("{}/{}", fmt_tokens(s.used), fmt_tokens(s.max));
-    let ctx_long = format!("{} {} {}%", ctx_short, ctx_bar(pct, 8), pct);
-    let ctx_pct = format!("ctx {}%", pct);
+    let ctx_long = format!("{} {} {}", paint(&ctx_short, CREAM), ctx_bar(pct, 8), paint(&format!("{}%", pct), CREAM));
+    let ctx_pct = format!("{} {}", label("ctx"), paint(&format!("{}%", pct), CREAM));
     let (cwd_long, cwd_short) = (cwd_label(s.cwd), cwd_base(s.cwd));
     let state = match s.state {
-        RunState::Ready => format!("{} {}", paint("✓", GREEN), paint("ready", GREEN)),
-        RunState::Working => format!("{} {}", paint("◈", BLAZE), paint("working", BLAZE)),
-        RunState::Cancelling => format!("{} {}", paint("⚠", YELLOW), paint("cancelling", YELLOW)),
+        RunState::Ready => format!("{} {}", paint("✓", MAUVE), dim("ready")),
+        RunState::Working => format!("{} {}", paint("◈", SANDY), paint("working", SANDY)),
+        RunState::Cancelling => format!("{} {}", paint("⚠", CORAL), paint("cancelling", CORAL)),
     };
     let eyes = if s.eyes.trim().is_empty() || s.eyes == "off" { "off".to_string() } else { clamp_str(s.eyes, 22) };
 
@@ -920,17 +1000,17 @@ pub fn status_bar(s: &StatusInfo, w: usize) -> String {
         let mut f: Vec<(u8, String)> = vec![(9, paint(&clamp_str(short_model, model_cap), CREAM))];
         f.push((6, dim(cwd)));
         if let Some(c) = ctx {
-            f.push((8, paint(c, CREAM)));
+            f.push((8, c.to_string()));
         }
         if let Some(t) = s.tps {
-            f.push((4, dim(&format!("↑ {:.0} t/s", t))));
+            f.push((4, format!("{} {}", label("↑"), dim(&format!("{:.0} t/s", t)))));
         }
         if let Some(ms) = s.elapsed_ms {
             f.push((7, dim(&fmt_dur(ms))));
         }
-        f.push((3, format!("{} {}", dim("vision:"), paint(&eyes, if eyes == "off" { OLIVE } else { SANDY }))));
+        f.push((3, format!("{} {}", label("vision:"), paint(&eyes, if eyes == "off" { MUTED } else { CREAM }))));
         if s.pc_armed {
-            f.push((10, bold("⚡ pc: ARMED", RED)));
+            f.push((10, bold("⚡ pc: ARMED", CORAL)));
         }
         f.push((9, state.clone()));
         f.retain(|(p, _)| *p >= keep);
@@ -995,7 +1075,7 @@ pub fn sanitize_display(s: &str) -> String {
 /// horizontally so the cursor always stays visible within `w` columns. Returns `(row, cursor_col)`.
 /// Control chars in `input` are rendered via [`display_char`] (never raw).
 pub fn composer_row(input: &[char], cursor: usize, w: usize, placeholder: &str) -> (String, usize) {
-    let prompt = paint("› ", BLAZE);
+    let prompt = paint("› ", SANDY);
     if input.is_empty() {
         let room = w.saturating_sub(2);
         return (format!("{}{}", prompt, paint(&clamp_str(placeholder, room), MUTED)), 2);
@@ -1034,7 +1114,7 @@ pub fn popup_rows(items: &[crate::complete::Item], sel: usize, w: usize) -> Vec<
         let room = w.saturating_sub(name_w + 6);
         let desc = clamp_str(&it.desc, room);
         let row = if i == sel {
-            format!("{} {}  {}", paint("▸", BLAZE), bold(&label, SANDY), paint(&desc, CREAM))
+            format!("{} {}  {}", paint("▸", BANANA), bold(&label, BANANA), paint(&desc, CREAM))
         } else {
             format!("  {}  {}", paint(&label, CREAM), dim(&desc))
         };
@@ -1070,9 +1150,9 @@ pub fn spinner_row(text: &str, w: usize) -> String {
     clamp_line(
         &format!(
             "{} {}{}",
-            paint("((◈", BLAZE),
+            paint("((◈", SANDY),
             bold(text, SANDY),
-            paint("))", BLAZE)
+            paint("))", SANDY)
         ),
         w,
     )
@@ -1089,9 +1169,9 @@ pub fn fmt_tokens(n: u64) -> String {
     }
 }
 
-/// A full-width warm horizontal rule (the composer's top rule).
-pub fn rule_line(w: usize) -> String {
-    rule_run("─", 0, w, w, &FIRE)
+/// The composer's full-width top rule, colored by what the turn is doing.
+pub fn rule_line(w: usize, state: RunState) -> String {
+    paint(&"─".repeat(w), state.frame().colors().0)
 }
 
 #[cfg(test)]
@@ -1125,33 +1205,58 @@ mod tests {
     }
 
     #[test]
-    fn compact_welcome_has_eight_aligned_rows_and_braille() {
+    fn compact_welcome_has_eight_aligned_rows_and_the_scorpion() {
         for w in [120usize, 80, 50] {
             let rows = home(w, 50);
             assert_eq!(rows.len(), 8);
-            assert!(rows.iter().all(|r| vis_width(r) <= w));
+            assert!(rows.iter().all(|r| vis_width(r) == w.min(96)), "every row spans the card");
             let text = plain(&rows.join("\n"));
             assert!(text.starts_with("╭─ ◈ kennari"));
-            assert_eq!(text.contains('⢶'), w >= 60);
+            assert_eq!(text.contains('▀'), w >= 60);
             assert!(text.contains("vision"));
         }
     }
 
     #[test]
-    fn palette_matches_the_critique_hex_colors() {
-        assert_eq!(BLAZE, (255, 138, 61), "brand orange");
-        assert_eq!(CREAM, (240, 226, 210), "content");
-        assert_eq!(OLIVE, (176, 168, 156), "dim metadata");
-        assert_eq!(BORDER, (110, 115, 141), "everyday borders");
-        assert_eq!(GREEN, (166, 218, 149), "success");
-        assert_eq!(YELLOW, (238, 212, 159), "autopilot/warnings");
-        assert_eq!(RED, (237, 135, 150), "failures");
-        let mut palette = 0;
-        for c in [BLAZE, CREAM, OLIVE, BORDER, GREEN, YELLOW, RED] {
-            assert_ne!((c.0, c.1, c.2), (0, 0, 0));
-            palette += 1;
+    fn palette_and_frame_states() {
+        let hex = |c: Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+        assert_eq!([PLUM, MAUVE, SANDY, CORAL, BANANA].map(hex), ["#582630", "#A54657", "#F1A66A", "#F26157", "#F7EE7F"]);
+        assert_eq!(Frame::Idle.colors().0, PLUM);
+        assert_eq!(Frame::Default.colors().0, MAUVE);
+        assert_eq!(Frame::Active.colors().0, SANDY);
+        assert_eq!(Frame::Error.colors().0, CORAL);
+        assert_eq!(RunState::Working.frame(), Frame::Active);
+        assert_eq!(RunState::Cancelling.frame(), Frame::Error);
+        // Plum is unreadable as text on a dark terminal: it may only draw borders.
+        for f in [Frame::Idle, Frame::Default, Frame::Active, Frame::Alert, Frame::Error] {
+            assert_ne!(f.colors().1, PLUM, "{f:?} title");
         }
-        assert_eq!(palette, 7);
+    }
+
+    #[test]
+    fn scorpion_is_rectangular_and_scales_to_the_pane() {
+        assert!(SCORPION.iter().all(|r| r.len() == SCORPION_W));
+        for (w, rows, cols) in [(120usize, 12, 40), (40, 12, 40), (39, 6, 20), (20, 6, 20)] {
+            let art = splash(w);
+            assert_eq!(art.len(), rows, "{w} cols");
+            assert!(art.iter().all(|r| vis_width(r) == cols), "{w} cols");
+        }
+        assert!(splash(19).is_empty());
+        let small: Vec<String> = scorpion(1).iter().map(|r| plain(r)).collect();
+        assert!(small.iter().all(|r| r.chars().all(|c| " ▀▄█".contains(c))));
+    }
+
+    #[test]
+    fn open_panels_share_the_rounded_corners_and_never_wrap() {
+        for w in [120usize, 80, 50, 20, 12] {
+            for title in ["kennari", "日本語 — a long title that has to be cut somewhere"] {
+                let top = open_top(title, w, Frame::Default);
+                assert_eq!(vis_width(&open_bottom("", w, Frame::Default)), w);
+                assert!(vis_width(&top) <= w && plain(&top).starts_with("╭─ "), "{w}: {}", plain(&top));
+                assert_no_wrap(&[open_row(title, w, Frame::Error), open_bottom(title, w, Frame::Error)], w);
+            }
+            assert_eq!(vis_width(&open_top("ok", w, Frame::Active)), w);
+        }
     }
 
     #[test]
@@ -1249,20 +1354,25 @@ mod tests {
         assert_eq!(
             p,
             [
-                "✓ Edited src/a.rs +2 −1",
-                "        one();",
-                "  -     two();",
-                "  +     TWO();",
-                "        three();",
-                "        four();",
-                "  +     five();",
-                "    }",
+                format!("╭─ ✓ Edited src/a.rs +2 −1 {}", "─".repeat(53)).as_str(),
+                "│       one();",
+                "│ -     two();",
+                "│ +     TWO();",
+                "│       three();",
+                "│       four();",
+                "│ +     five();",
+                "│   }",
+                format!("╰{}", "─".repeat(79)).as_str(),
             ]
         );
         // Pure insertion / deletion / no visible change.
-        assert_eq!(plain(&patch_rows("f", "", "x\ny", 80).join("|")), "✓ Edited f +2 −0|  + x|  + y");
-        assert_eq!(plain(&patch_rows("f", "x", "", 80).join("|")), "✓ Edited f +0 −1|  - x");
-        assert_eq!(patch_rows("f", "x", "x", 80).len(), 1);
+        let body = |old: &str, new: &str| {
+            let rows = patch_rows("f", old, new, 80);
+            plain(&rows[1..rows.len() - 1].join("|"))
+        };
+        assert_eq!(body("", "x\ny"), "│ + x|│ + y");
+        assert_eq!(body("x", ""), "│ - x");
+        assert_eq!(plain(&patch_rows("f", "x", "x", 80).join("|")), "✓ Edited f +0 −0", "nothing to frame");
     }
 
     #[test]
@@ -1270,12 +1380,12 @@ mod tests {
         let old: String = (0..40).map(|i| format!("old {i}\n")).collect();
         let new: String = (0..40).map(|i| format!("new {i}\n")).collect();
         let rows = patch_rows("f", &old, &new, 80);
-        assert_eq!(rows.len(), 1 + DIFF_MAX_ROWS);
-        assert_eq!(plain(&rows[0]), "✓ Edited f +40 −40");
-        assert_eq!(plain(rows.last().unwrap()), "  … 69 more lines");
+        assert_eq!(rows.len(), 1 + DIFF_MAX_ROWS, "header, 11 lines, closing note");
+        assert!(plain(&rows[0]).starts_with("╭─ ✓ Edited f +40 −40 ──"));
+        assert_eq!(plain(rows.last().unwrap()), "╰─ … 69 more lines");
         // Past the LCS limit the block is shown as replaced, still counted exactly.
         let huge = |c: &str| (0..3000).map(|i| format!("{c}{i}\n")).collect::<String>();
-        assert!(plain(&patch_rows("f", &huge("a"), &huge("b"), 80)[0]).ends_with("+3000 −3000"));
+        assert!(plain(&patch_rows("f", &huge("a"), &huge("b"), 80)[0]).contains("+3000 −3000 ─"));
 
         let evil = format!("\t\x1b[2J\x07{}\r", "日—✓é".repeat(50));
         for w in [120usize, 80, 50, 20, 12] {
@@ -1395,7 +1505,7 @@ mod tests {
     #[test]
     fn rule_spans_the_full_terminal_width() {
         for w in [120usize, 80, 50] {
-            assert_eq!(vis_width(&rule_line(w)), w);
+            assert_eq!(vis_width(&rule_line(w, RunState::Ready)), w);
         }
     }
 
